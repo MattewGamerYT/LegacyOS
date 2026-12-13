@@ -1,0 +1,73 @@
+[package]
+name = "legacyos-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "legacyos-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+spin.workspace = true
+bitflags.workspace = true
+x86_64.workspace = true
+limine.workspace = true
+linked_list_allocator.workspace = true
+uart_16550.workspace = true
+legacy-abi = { path = "../crates/legacy-abi" }
+legacy-lib-bsd = { path = "../Packages/legacy-lib-bsd" }
+legacy-lib-cfg = { path = "../Packages/legacy-lib-cfg" }
+legacy-lib-sys = { path = "../Packages/legacy-lib-sys" }
+legacy-lib-gfx = { path = "../Packages/legacy-lib-gfx" }
+legacy-lib-ui = { path = "../Packages/legacy-lib-ui" }
+legacy-lib-tui = { path = "../Packages/legacy-lib-tui" }
+legacy-lib-vulkan = { path = "../Packages/legacy-lib-vulkan" }
+legacy-lib-net = { path = "../Packages/legacy-lib-net" }
+legacy-lib-fs = { path = "../Packages/legacy-lib-fs" }
+legacy-lib-legacyfs = { path = "../Packages/legacy-lib-legacyfs" }
+legacy-lib-elf = { path = "../Packages/legacy-lib-elf" }
+legacy-lib-auth = { path = "../Packages/legacy-lib-auth" }
+legacy-lib-wm = { path = "../Packages/legacy-lib-wm" }
+legacy-lib-wayland = { path = "../Packages/legacy-lib-wayland" }
+legacy-lib-audio = { path = "../Packages/legacy-lib-audio" }
+legacy-lib-archive = { path = "../Packages/legacy-lib-archive" }
+legacy-drv-e1000 = { path = "../Packages/legacy-drv-e1000" }
+legacy-drv-ahci = { path = "../Packages/legacy-drv-ahci" }
+legacy-drv-ata = { path = "../Packages/legacy-drv-ata" }
+legacy-drv-nvme = { path = "../Packages/legacy-drv-nvme" }
+legacy-drv-hda = { path = "../Packages/legacy-drv-hda" }
+legacy-drv-hdmi = { path = "../Packages/legacy-drv-hdmi" }
+legacy-drv-xhci = { path = "../Packages/legacy-drv-xhci" }
+legacy-drv-usb-legacy = { path = "../Packages/legacy-drv-usb-legacy" }
+legacy-drv-ps2 = { path = "../Packages/legacy-drv-ps2" }
+legacy-drv-pcspkr = { path = "../Packages/legacy-drv-pcspkr" }
+legacy-drv-rtc = { path = "../Packages/legacy-drv-rtc" }
+legacy-drv-vbox = { path = "../Packages/legacy-drv-vbox" }
+legacy-drv-amdgpu = { path = "../Packages/legacy-drv-amdgpu" }
+legacy-drv-nvidia = { path = "../Packages/legacy-drv-nvidia" }
+legacy-drv-generic = { path = "../Packages/legacy-drv-generic" }
+legacy-drv-virtio = { path = "../Packages/legacy-drv-virtio" }
+legacy-drv-acpi-ec = { path = "../Packages/legacy-drv-acpi-ec" }
+legacy-lib-crc = { path = "../Packages/legacy-lib-crc" }
+legacy-lib-text = { path = "../Packages/legacy-lib-text" }
+legacy-lib-math = { path = "../Packages/legacy-lib-math" }
+legacy-lib-display = { path = "../Packages/legacy-lib-display" }
+legacy-lib-a11y = { path = "../Packages/legacy-lib-a11y" }
+legacy-drv-amd-chipset = { path = "../Packages/legacy-drv-amd-chipset" }
+legacy-lib-fm = { path = "../Packages/legacy-lib-fm" }
+legacy-lib-leg = { path = "../Packages/legacy-lib-leg" }
+legacy-lib-acpi = { path = "../Packages/legacy-lib-acpi" }
+legacy-lib-edid = { path = "../Packages/legacy-lib-edid" }
+legacy-lib-ipv4 = { path = "../Packages/legacy-lib-ipv4" }
+legacy-lib-color = { path = "../Packages/legacy-lib-color" }
+legacy-drv-rtl8169 = { path = "../Packages/legacy-drv-rtl8169" }
+legacy-drv-e1000e = { path = "../Packages/legacy-drv-e1000e" }
+legacy-drv-wifi = { path = "../Packages/legacy-drv-wifi" }
+legacy-drv-bluetooth = { path = "../Packages/legacy-drv-bluetooth" }
+
+[features]
+mousedebug = []
+de-trace = []

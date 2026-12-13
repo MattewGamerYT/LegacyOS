@@ -1,0 +1,11 @@
+[package]
+name = "legacy-lib-ipv4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+legacy-lib-crc = { path = "../legacy-lib-crc" }

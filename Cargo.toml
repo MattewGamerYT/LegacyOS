@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "xtask",
+    "kernel",
+    "crates/legacy-abi",
+    "Packages/legacy-pkg-base",
+    "Packages/legacy-lib-bsd",
+    "Packages/legacy-lib-cfg",
+    "Packages/legacy-lib-sys",
+    "Packages/legacy-lib-gfx",
+    "Packages/legacy-lib-ui",
+    "Packages/legacy-lib-tui",
+    "Packages/legacy-lib-vulkan",
+    "Packages/legacy-lib-net",
+    "Packages/legacy-lib-fs",
+    "Packages/legacy-lib-legacyfs",
+    "Packages/legacy-lib-elf",
+    "Packages/legacy-lib-auth",
+    "Packages/legacy-lib-wm",
+    "Packages/legacy-lib-wayland",
+    "Packages/legacy-lib-display",
+    "Packages/legacy-lib-a11y",
+    "Packages/legacy-drv-amd-chipset",
+    "Packages/legacy-lib-fm",
+    "Packages/legacy-lib-leg",
+    "Packages/legacy-lib-acpi",
+    "Packages/legacy-lib-edid",
+    "Packages/legacy-lib-audio",
+    "Packages/legacy-lib-archive",
+    "Packages/legacy-drv-e1000",
+    "Packages/legacy-drv-ahci",
+    "Packages/legacy-drv-ata",
+    "Packages/legacy-drv-nvme",
+    "Packages/legacy-drv-hda",
+    "Packages/legacy-drv-hdmi",
+    "Packages/legacy-drv-xhci",
+    "Packages/legacy-drv-usb-legacy",
+    "Packages/legacy-drv-ps2",
+    "Packages/legacy-drv-pcspkr",
+    "Packages/legacy-drv-rtc",
+    "Packages/legacy-drv-vbox",
+    "Packages/legacy-drv-amdgpu",
+    "Packages/legacy-drv-nvidia",
+    "Packages/legacy-drv-generic",
+    "Packages/legacy-drv-virtio",
+    "Packages/legacy-drv-acpi-ec",
+    "Packages/legacy-lib-crc",
+    "Packages/legacy-lib-text",
+    "Packages/legacy-lib-math",
+    "Packages/legacy-lib-ipv4",
+    "Packages/legacy-lib-color",
+    "Packages/legacy-drv-rtl8169",
+    "Packages/legacy-drv-e1000e",
+    "Packages/legacy-drv-wifi",
+    "Packages/legacy-drv-bluetooth",
+]
+
+[workspace.package]
+version = "0.2.0-kernel"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+spin = "0.9.8"
+bitflags = "2.6.0"
+x86_64 = "0.15.2"
+limine = "0.5.0"
+linked_list_allocator = "0.10.5"
+uart_16550 = "0.3.2"
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+debug = false
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

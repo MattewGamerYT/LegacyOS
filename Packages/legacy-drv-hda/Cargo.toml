@@ -1,0 +1,9 @@
+[package]
+name = "legacy-drv-hda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+path = "src/lib.rs"

@@ -1,0 +1,4 @@
+# Device       Mountpoint    FStype    Options     Dump  Pass
+ram0          /             legacyfs  rw,noatime  0     0
+devfs         /dev          devfs     rw          0     0
+procfs        /proc         procfs    rw          0     0

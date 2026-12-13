@@ -1,0 +1,11 @@
+[package]
+name = "legacy-lib-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+legacy-lib-gfx = { path = "../legacy-lib-gfx" }

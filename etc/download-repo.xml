@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- LegacyOS Package & Library Repository Manifest (/etc/download-repo.xml) -->
+<!-- Edit directly inside LegacyOS using: 'nano /etc/download-repo.xml' or 'repo add/set' -->
+<legacyos-repo version="1" arch="x86_64">
+  <repositories>
+    <repo id="legacyos-core" url="https://pkg.legacyos.org/x86_64/core" enabled="true" />
+    <repo id="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers" enabled="true" />
+    <repo id="legacyos-local" url="file:///pkg" enabled="true" />
+  </repositories>
+  <packages>
+    <package name="core-kernel-base" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/core-kernel-base.rpkg" />
+    <package name="lib-legacy-bsd" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-bsd.rpkg" />
+    <package name="lib-legacy-cfg" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-cfg.rpkg" />
+    <package name="lib-legacy-sys" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-sys.rpkg" />
+    <package name="lib-legacy-gfx" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-gfx.rpkg" />
+    <package name="lib-legacy-ui" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-ui.rpkg" />
+    <package name="lib-legacy-tui" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-tui.rpkg" />
+    <package name="lib-legacy-vulkan" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-vulkan.rpkg" />
+    <package name="lib-legacy-net" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-net.rpkg" />
+    <package name="lib-legacy-fs" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-fs.rpkg" />
+    <package name="lib-legacy-elf" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-elf.rpkg" />
+    <package name="lib-legacy-auth" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-auth.rpkg" />
+    <package name="lib-legacy-wm" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-wm.rpkg" />
+    <package name="lib-legacy-audio" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-audio.rpkg" />
+    <package name="lib-legacy-archive" type=".rpkg" repo="legacyos-core" url="https://pkg.legacyos.org/x86_64/core/lib-legacy-archive.rpkg" />
+    <library name="liblegacy_core" type=".kl" repo="legacyos-local" url="file:///lib/liblegacy_core.kl" />
+    <library name="liblegacy_ui" type=".kl" repo="legacyos-local" url="file:///lib/liblegacy_ui.kl" />
+    <library name="liblegacy_tui" type=".kl" repo="legacyos-local" url="file:///lib/liblegacy_tui.kl" />
+    <library name="liblegacy_sys" type=".kl" repo="legacyos-local" url="file:///lib/liblegacy_sys.kl" />
+    <library name="liblegacy_wm" type=".kl" repo="legacyos-local" url="file:///lib/liblegacy_wm.kl" />
+    <library name="liblegacy_audio" type=".kl" repo="legacyos-local" url="file:///lib/liblegacy_audio.kl" />
+    <library name="liblegacy_archive" type=".kl" repo="legacyos-local" url="file:///lib/liblegacy_archive.kl" />
+    <library name="libvulkan_icd" type=".kl" repo="legacyos-local" url="file:///lib/libvulkan_icd.kl" />
+    <package name="driver-e1000-nic" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-e1000-nic.rpkg" />
+    <package name="driver-ahci-sata" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-ahci-sata.rpkg" />
+    <package name="driver-ata-pio" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-ata-pio.rpkg" />
+    <package name="driver-nvme-pcie" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-nvme-pcie.rpkg" />
+    <package name="driver-hda-audio" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-hda-audio.rpkg" />
+    <package name="driver-hdmi-display" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-hdmi-display.rpkg" />
+    <package name="driver-xhci-usb" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-xhci-usb.rpkg" />
+    <package name="driver-usb-legacy" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-usb-legacy.rpkg" />
+    <package name="driver-ps2-hid" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-ps2-hid.rpkg" />
+    <package name="driver-pcspkr-beep" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-pcspkr-beep.rpkg" />
+    <package name="driver-cmos-rtc" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-cmos-rtc.rpkg" />
+    <package name="driver-vbox-guest" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-vbox-guest.rpkg" />
+    <package name="driver-amdgpu-probe" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-amdgpu-probe.rpkg" />
+    <package name="driver-nvidia-gpu" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-nvidia-gpu.rpkg" />
+    <package name="driver-generic-pc" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-generic-pc.rpkg" />
+    <package name="driver-virtio-pci" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-virtio-pci.rpkg" />
+    <package name="driver-acpi-ec" type=".rpkg" repo="legacyos-drivers" url="https://pkg.legacyos.org/x86_64/drivers/driver-acpi-ec.rpkg" />
+  </packages>
+</legacyos-repo>

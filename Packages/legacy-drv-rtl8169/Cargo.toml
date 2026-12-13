@@ -1,0 +1,8 @@
+[package]
+name = "legacy-drv-rtl8169"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]

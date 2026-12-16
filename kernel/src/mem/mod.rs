@@ -82,6 +82,56 @@ impl BitmapFrameAllocator {
         None
     }
 
+    pub fn alloc_frame_below(&mut self, max_frame_excl: usize) -> Option<PhysFrame<Size4KiB>> {
+        let max_words = ((max_frame_excl + 63) / 64).min(BITMAP_WORDS);
+        for word_idx in 0..max_words {
+            let word = self.bitmap[word_idx];
+            if word != u64::MAX {
+                let bit = (!word).trailing_zeros() as usize;
+                let frame_num = word_idx * 64 + bit;
+                if frame_num == 0 || frame_num >= max_frame_excl {
+                    continue;
+                }
+                self.bitmap[word_idx] = word | (1u64 << bit);
+                self.allocated_count += 1;
+                return PhysFrame::from_start_address(PhysAddr::new((frame_num * 4096) as u64)).ok();
+            }
+        }
+        None
+    }
+
+    pub fn alloc_contiguous_below(&mut self, pages: usize, max_frame_excl: usize) -> Option<PhysFrame<Size4KiB>> {
+        if pages == 0 {
+            return None;
+        }
+        if pages == 1 {
+            return self.alloc_frame_below(max_frame_excl);
+        }
+        let limit = max_frame_excl.min(self.max_frames);
+        let mut run = 0usize;
+        let mut start = 1usize;
+        for f in 1..limit {
+            let word = f / 64;
+            let bit = f % 64;
+            if (self.bitmap[word] & (1u64 << bit)) == 0 {
+                if run == 0 {
+                    start = f;
+                }
+                run += 1;
+                if run == pages {
+                    for mark in start..(start + pages) {
+                        self.bitmap[mark / 64] |= 1u64 << (mark % 64);
+                    }
+                    self.allocated_count += pages;
+                    return PhysFrame::from_start_address(PhysAddr::new((start * 4096) as u64)).ok();
+                }
+            } else {
+                run = 0;
+            }
+        }
+        None
+    }
+
     pub fn free_frame_raw(&mut self, frame: PhysFrame<Size4KiB>) {
         let frame_num = (frame.start_address().as_u64() / 4096) as usize;
         if frame_num > 0 && frame_num < self.max_frames {
@@ -168,6 +218,8 @@ pub fn heap_usage() -> (usize, usize) {
 
 /// Maps a physical PCI MMIO page range (e.g. e1000 BAR0 or AHCI BAR5) into the kernel MMIO window.
 pub unsafe fn map_mmio_pages(phys_addr: u64, pages: u64) -> Option<*mut u8> {
+    use x86_64::structures::paging::Translate;
+
     let hhdm = MEMORY_SUMMARY.lock().hhdm_offset;
     if hhdm == 0 || phys_addr == 0 || pages == 0 {
         return None;
@@ -181,12 +233,15 @@ pub unsafe fn map_mmio_pages(phys_addr: u64, pages: u64) -> Option<*mut u8> {
 
     for i in 0..pages {
         let p = aligned_phys + i * 4096;
-        let v = MMIO_VIRT_BASE + p;
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(v));
+        let v = VirtAddr::new(MMIO_VIRT_BASE + p);
+        if mapper.translate_addr(v).is_some() {
+            continue;
+        }
+        let page = Page::<Size4KiB>::containing_address(v);
         let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(p));
         match mapper.map_to(page, frame, flags, &mut *frame_alloc) {
             Ok(flush) => flush.flush(),
-            Err(MapToError::PageAlreadyMapped(_)) => {}
+            Err(MapToError::PageAlreadyMapped(_)) | Err(MapToError::ParentEntryHugePage) => {}
             Err(_) => return None,
         }
     }
@@ -237,6 +292,32 @@ pub fn alloc_dma_page() -> Option<(u64, *mut u8)> {
     let phys = frame.start_address().as_u64();
     let virt = (hhdm + phys) as *mut u8;
     unsafe { core::ptr::write_bytes(virt, 0, 4096) };
+    Some((phys, virt))
+}
+
+/// Allocates one 4 KiB DMA page guaranteed below 4 GiB physical (`phys <= 0xFFFF_F000`).
+pub fn alloc_dma_page_32() -> Option<(u64, *mut u8)> {
+    let hhdm = MEMORY_SUMMARY.lock().hhdm_offset;
+    if hhdm == 0 {
+        return None;
+    }
+    let frame = FRAME_ALLOCATOR.lock().alloc_frame_below(0x10_0000)?;
+    let phys = frame.start_address().as_u64();
+    let virt = (hhdm + phys) as *mut u8;
+    unsafe { core::ptr::write_bytes(virt, 0, 4096) };
+    Some((phys, virt))
+}
+
+/// Allocates `pages` contiguous 4 KiB DMA pages guaranteed below 4 GiB physical (for VirtIO split queues).
+pub fn alloc_contiguous_dma_pages_32(pages: usize) -> Option<(u64, *mut u8)> {
+    let hhdm = MEMORY_SUMMARY.lock().hhdm_offset;
+    if hhdm == 0 || pages == 0 {
+        return None;
+    }
+    let frame = FRAME_ALLOCATOR.lock().alloc_contiguous_below(pages, 0x10_0000)?;
+    let phys = frame.start_address().as_u64();
+    let virt = (hhdm + phys) as *mut u8;
+    unsafe { core::ptr::write_bytes(virt, 0, pages * 4096) };
     Some((phys, virt))
 }
 

@@ -47,6 +47,9 @@ pub struct Ui {
     pub down: bool,
     pub pressed: bool,
     pub released: bool,
+    pub right_down: bool,
+    pub right_pressed: bool,
+    pub right_released: bool,
     pub key: Option<(u32, u8, bool, bool)>, // code, ascii, ctrl, shift
     pub scroll: i32,
     pub focus_id: u32,
@@ -57,6 +60,8 @@ pub struct Ui {
     next_id: u32,
     /// Dropdown popups are painted last, on top of everything.
     popups: Vec<Popup>,
+    hot_rects: Vec<(u32, i32, i32, i32, i32)>,
+    hover_sig: u64,
     pub dirty: bool,
 }
 
@@ -74,17 +79,51 @@ impl Ui {
         Self { dirty: true, ..Default::default() }
     }
 
+    fn hover_signature(&self, x: i32, y: i32) -> u64 {
+        if self.open_dropdown != 0 {
+            for p in &self.popups {
+                let h = p.items.len() as i32 * 26 + 8;
+                let py = p.y;
+                if in_rect((x, y), p.x, py, p.w, h) {
+                    let row = ((y - py - 4) / 26).max(0) as u64;
+                    return 0x1_0000_0000 | row;
+                }
+            }
+            return 0x2_0000_0000;
+        }
+        for &(id, rx, ry, rw, rh) in &self.hot_rects {
+            if in_rect((x, y), rx, ry, rw, rh) {
+                return id as u64;
+            }
+        }
+        0
+    }
+
     /// Feeds one input event; returns true if the UI needs a repaint.
     pub fn event(&mut self, ev: &InputEvent) -> bool {
         match *ev {
-            InputEvent::PointerMotion { x, y } | InputEvent::PointerEnter { x, y } => {
+            InputEvent::PointerMotion { x, y } => {
                 self.mouse = (x, y);
+                let sig = self.hover_signature(x, y);
+                if self.drag_id != 0 || sig != self.hover_sig {
+                    self.hover_sig = sig;
+                    self.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            InputEvent::PointerEnter { x, y } => {
+                self.mouse = (x, y);
+                self.hover_sig = self.hover_signature(x, y);
                 self.dirty = true;
                 true
             }
             InputEvent::PointerLeave => {
                 self.mouse = (-1, -1);
+                self.hover_sig = 0;
                 self.down = false;
+                self.right_down = false;
                 self.dirty = true;
                 true
             }
@@ -95,6 +134,21 @@ impl Ui {
                 } else {
                     self.released = true;
                 }
+                self.dirty = true;
+                true
+            }
+            InputEvent::PointerButton { button: 0x111, pressed } => {
+                self.right_down = pressed;
+                if pressed {
+                    self.right_pressed = true;
+                } else {
+                    self.right_released = true;
+                }
+                self.dirty = true;
+                true
+            }
+            InputEvent::PointerAxis { delta, .. } => {
+                self.scroll += delta;
                 self.dirty = true;
                 true
             }
@@ -111,6 +165,7 @@ impl Ui {
     pub fn begin(&mut self) {
         self.next_id = 1;
         self.popups.clear();
+        self.hot_rects.clear();
     }
 
     /// Call after laying out; clears one-shot input.
@@ -137,6 +192,8 @@ impl Ui {
         self.popups = popups;
         self.pressed = false;
         self.released = false;
+        self.right_pressed = false;
+        self.right_released = false;
         self.key = None;
         self.scroll = 0;
         self.dirty = false;
@@ -174,13 +231,13 @@ impl Ui {
 
     pub fn button(&mut self, cv: &mut Canvas, x: i32, y: i32, w: i32, label: &str, primary: bool) -> Action {
         let id = self.id();
+        self.hot_rects.push((id, x, y, w, 28));
         let hover = in_rect(self.mouse, x, y, w, 28) && !self.popup_hit();
         let held = hover && self.down;
         let bg = if primary { if held { 0x3A6FCC } else if hover { ACCENT_HI } else { ACCENT } } else if held { 0x44444A } else if hover { 0x3B3B40 } else { PANEL_HI };
         cv.fill_rounded(x, y, w, 28, 5, bg);
         let tw = label.chars().count() as i32 * 8;
         cv.text(x + (w - tw) / 2, y + 6, label, if primary { 0x08121F } else { TEXT });
-        let _ = id;
         if hover && self.pressed {
             self.dirty = true;
             return Action::Clicked;
@@ -191,6 +248,7 @@ impl Ui {
     /// Toggle switch with a label on the left. Returns `Toggled` when flipped.
     pub fn toggle(&mut self, cv: &mut Canvas, x: i32, y: &mut i32, w: i32, label: &str, on: bool) -> Action {
         let id = self.id();
+        self.hot_rects.push((id, x, *y, w, ROW_H));
         let sx = x + w - 44;
         let hover = in_rect(self.mouse, x, *y, w, ROW_H) && !self.popup_hit();
         if hover {
@@ -201,7 +259,6 @@ impl Ui {
         let knob_x = if on { sx + 20 } else { sx + 2 };
         cv.fill_rounded(knob_x, *y + 7, 16, 16, 8, 0xFFFFFF);
         let act = if hover && self.pressed { Action::Toggled(!on) } else { Action::None };
-        let _ = id;
         *y += ROW_H;
         act
     }
@@ -220,6 +277,7 @@ impl Ui {
         let fillw = ((value - min).clamp(0, span) as i64 * tw as i64 / span as i64) as i32;
         cv.fill_rounded(tx, ty - 2, fillw.max(6), 6, 3, ACCENT);
         let kx = tx + fillw;
+        self.hot_rects.push((id, tx - 8, ty - 12, tw + 16, 26));
         let hover = in_rect(self.mouse, tx - 8, ty - 12, tw + 16, 26) && !self.popup_hit();
         let active = self.drag_id == id;
         cv.fill_rounded(kx - 8, ty - 7, 16, 16, 8, if active || hover { 0xFFFFFF } else { 0xDADADF });
@@ -248,6 +306,7 @@ impl Ui {
         cv.text(x, *y + 2, label, TEXT);
         let bx = x + w / 2;
         let bw = w - w / 2;
+        self.hot_rects.push((id, bx, *y - 2, bw, 28));
         let open = self.open_dropdown == id;
         let hover = in_rect(self.mouse, bx, *y - 2, bw, 28) && (!self.popup_hit() || open);
         cv.fill_rounded(bx, *y - 2, bw, 28, 5, if open { 0x3B3B40 } else if hover { 0x36363B } else { PANEL_HI });
@@ -259,9 +318,9 @@ impl Ui {
         }
         let mut act = Action::None;
         if open {
-            self.popups.push(Popup { id, x: bx, y: *y + 28, w: bw, items: items.to_vec(), selected });
             let h = items.len() as i32 * 26 + 8;
             let py = if *y + 28 + h > cv.h { (cv.h - h).max(0) } else { *y + 28 };
+            self.popups.push(Popup { id, x: bx, y: py, w: bw, items: items.to_vec(), selected });
             if self.pressed {
                 if in_rect(self.mouse, bx, py, bw, h) {
                     let idx = ((self.mouse.1 - py - 4) / 26).max(0) as usize;
@@ -283,6 +342,7 @@ impl Ui {
     /// Single-line text field. Edits `value` in place.
     pub fn text_field(&mut self, cv: &mut Canvas, x: i32, y: i32, w: i32, value: &mut String, id_hint: u32, digits_only: bool) -> Action {
         let id = 1000 + id_hint;
+        self.hot_rects.push((id, x, y, w, 28));
         let hover = in_rect(self.mouse, x, y, w, 28) && !self.popup_hit();
         if hover && self.pressed {
             self.focus_id = id;
@@ -317,6 +377,7 @@ impl Ui {
         let mut act = Action::None;
         for (i, (title, detail, selected)) in rows.iter().enumerate() {
             let rh = 38;
+            self.hot_rects.push((9000 + i as u32, x, *y, w, rh));
             let hover = in_rect(self.mouse, x, *y, w, rh) && !self.popup_hit();
             let bg = if *selected { 0x2B3A57 } else if hover { 0x2F2F34 } else { PANEL };
             cv.fill_rounded(x, *y, w, rh - 4, 5, bg);
@@ -338,6 +399,7 @@ impl Ui {
         let mut act = Action::None;
         for (i, it) in items.iter().enumerate() {
             let ry = y + i as i32 * 34;
+            self.hot_rects.push((8000 + i as u32, x, ry, w, 32));
             let hover = in_rect(self.mouse, x, ry, w, 32) && !self.popup_hit();
             if i == selected {
                 cv.fill_rounded(x + 6, ry, w - 12, 32, 6, 0x2B3A57);

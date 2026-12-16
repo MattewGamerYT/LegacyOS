@@ -16,8 +16,11 @@ mod exec;
 mod fb_console;
 mod gfx;
 mod hal;
+mod installer;
 mod klog;
 mod mem;
+mod net;
+mod persist;
 mod serial;
 mod shell;
 mod sys_state;
@@ -79,8 +82,29 @@ macro_rules! kprintln {
     ($($arg:tt)*) => ($crate::kprint!("{}\n", format_args!($($arg)*)));
 }
 
+#[repr(C, align(16))]
+struct KernelStack([u8; 512 * 1024]);
+
+static mut KERNEL_STACK: KernelStack = KernelStack([0; 512 * 1024]);
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    let stack_top = (&raw const KERNEL_STACK as usize) + core::mem::size_of::<KernelStack>();
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "and rsp, -16",
+            "xor rbp, rbp",
+            "call {entry}",
+            top = in(reg) stack_top,
+            entry = sym kernel_main,
+            options(noreturn),
+        );
+    }
+}
+
+#[inline(never)]
+extern "C" fn kernel_main() -> ! {
     serial::init();
 
     // 1. Initialize physical frame allocator & kernel heap FIRST so any String/Vec works immediately.
@@ -134,6 +158,16 @@ pub extern "C" fn _start() -> ! {
     let platform = hal::detect_hardware_profile(&cpu, &pci);
     kprintln!("Platform profile: {}", platform.profile_name);
     kprintln!("  gpu=[{}] usb=[{}]", platform.gpu_driver, platform.usb_driver);
+    if platform.profile == hal::HardwareProfile::VirtualBox {
+        if let Some(vb) = hal::probe_vbox_guest() {
+            if let Some(rc) = vb.guest_info_rc {
+                kprintln!(
+                    "vbox0: VMMDev registered (rc={}, io={:#06x}, host_ms={:?}, vbe_vram={:?} MiB)",
+                    rc, vb.vmmdev_io_port, vb.host_time_ms, vb.vbe_vram_mib
+                );
+            }
+        }
+    }
 
     let mut installed_pkgs = 0usize;
     if let Some(mod_resp) = MODULE_REQUEST.get_response() {
@@ -152,8 +186,13 @@ pub extern "C" fn _start() -> ! {
     }
     vfs::ensure_default_etc_files();
     apps::ensure_default_apps_installed();
+    let persisted_dev = persist::init_and_mount_persistent_root();
+    if persisted_dev.is_some() {
+        vfs::ensure_default_etc_files();
+        apps::ensure_default_apps_installed();
+    }
 
-    let (hostname, theme_name, pkg_count, kl_count, repo_count, item_count) = {
+    let (hostname, theme_name, keymap_name, tz_hours, pkg_count, kl_count, repo_count, item_count) = {
         let vfs_guard = vfs::VFS.lock();
         let rc = vfs_guard
             .read("/etc/rc.conf")
@@ -166,6 +205,20 @@ pub extern "C" fn _start() -> ! {
             .as_deref()
             .and_then(|s| legacy_lib_cfg::get_kv_value(s, "console_theme"))
             .unwrap_or_else(|| alloc::string::String::from("legacy-vt"));
+        let km = rc
+            .as_deref()
+            .and_then(|s| legacy_lib_cfg::get_kv_value(s, "keymap"))
+            .unwrap_or_else(|| alloc::string::String::from("us"));
+        let tz = rc
+            .as_deref()
+            .and_then(|s| legacy_lib_cfg::get_kv_value(s, "tz_offset"))
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .or_else(|| {
+                rc.as_deref()
+                    .and_then(|s| legacy_lib_cfg::get_kv_value(s, "timezone"))
+                    .and_then(|id| acpi::find_timezone(&id).map(|z| z.offset_hours))
+            })
+            .unwrap_or(0);
         let (r_cnt, i_cnt) = vfs_guard
             .read("/etc/download-repo.xml")
             .and_then(|b| alloc::string::String::from_utf8(b).ok())
@@ -177,26 +230,50 @@ pub extern "C" fn _start() -> ! {
         (
             host,
             theme,
+            km,
+            tz,
             vfs_guard.packages().len(),
             vfs_guard.loaded_kls().len(),
             r_cnt,
             i_cnt,
         )
     };
+    let _ = arch::set_keymap(&keymap_name);
     fb_console::set_hostname(&hostname);
     if let Some(t) = legacy_lib_ui::theme_by_name(&theme_name) {
         fb_console::apply_theme(t);
     }
 
-    kprintln!("LegacyFS (LGFS) mounted on ram0 (4 KiB blocks, CRC32 verified).");
+    kprintln!(
+        "LegacyFS (LGFS) mounted on {} (4 KiB blocks, CRC32 verified).",
+        persisted_dev.unwrap_or("ram0")
+    );
     kprintln!("Native .ex application registry ready ({} default apps).", apps::DEFAULT_APPS.len());
     kprintln!("Mounted {} .rpkg packages ({} .kl libs, {} repo mirrors / {} index items).", pkg_count, kl_count, repo_count, item_count);
+    if let Some(ns) = net::auto_boot_network(cpu.tsc_mhz) {
+        kprintln!(
+            "net0: {} ({}) link={} ip={}",
+            ns.ifname,
+            ns.driver_name,
+            if ns.link_up { "UP" } else { "DOWN" },
+            net::format_ipv4(ns.ip)
+        );
+    }
 
     let dt = acpi::read_cmos_rtc();
-    kprintln!(
-        "\n{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-    );
+    let local_dt = acpi::apply_tz_offset(dt, tz_hours);
+    if tz_hours != 0 {
+        kprintln!(
+            "\n{:04}-{:02}-{:02} {:02}:{:02}:{:02} Local (UTC{:+}) | {:02}:{:02}:{:02} UTC",
+            local_dt.year, local_dt.month, local_dt.day, local_dt.hour, local_dt.minute, local_dt.second,
+            tz_hours, dt.hour, dt.minute, dt.second
+        );
+    } else {
+        kprintln!(
+            "\n{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+        );
+    }
     kprintln!("\nLegacyOS/amd64 ({}) (ttyv0)\n", hostname);
     kprintln!("LegacyOS 0.2.0-kernel (GENERIC-x86_64) #0: Native Rust Kernel");
     kprintln!("\nWelcome to LegacyOS!\n");
@@ -204,7 +281,7 @@ pub extern "C" fn _start() -> ! {
     kprintln!("Manual & Discovery:   man <cmd>   |   apropos <kw>   |   help");
     kprintln!("Packages & Modules:   pkg list   |   kldstat   |   legacy-update");
     kprintln!("Accounts:             create user [--admin]   |   user --log-in [--root] \"u\" \"p\"");
-    kprintln!("Desktop & Tools:      startde   |   stopde   |   netcheck   |   beep 5s   |   ui   |   vi /etc/rc.conf\n");
+    kprintln!("Desktop & Tools:      install   |   startde   |   stopde   |   netcheck   |   beep 5s   |   vi /etc/rc.conf\n");
     kprintln!("To customize this welcome banner, edit /etc/motd.");
 
     let mut session = legacy_lib_auth::SessionContext::bootstrap_shell();

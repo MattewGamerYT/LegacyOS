@@ -7,7 +7,7 @@ use super::server::{surface_state, BufferSnapshot, Client};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use legacy_lib_display::{letterbox, ColorLut, Grade, Placement, ScaleQuality};
+use legacy_lib_display::{letterbox, ColorLut, Grade, Placement, ScalePlan, ScaleQuality};
 use legacy_lib_wayland::Rect;
 
 pub struct Renderer {
@@ -21,12 +21,14 @@ pub struct Renderer {
     pub native_w: i32,
     pub native_h: i32,
     quality: ScaleQuality,
+    grade: Grade,
     lut: ColorLut,
     graded: bool,
     keep_aspect: bool,
-    /// Scaled+graded scanout image, reused between frames (native_w * native_h).
-    out: Vec<u32>,
+    /// Single-row burst buffer for graded/scaled scanline writes into uncached VRAM.
+    row_scratch: Vec<u32>,
     place: Placement,
+    plan: Option<ScalePlan>,
 }
 
 unsafe impl Send for Renderer {}
@@ -40,9 +42,12 @@ fn blend(dst: u32, src: u32, a: u32) -> u32 {
         return dst;
     }
     let inv = 255 - a;
-    let r = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * inv + 127) / 255;
-    let g = (((src >> 8) & 255) * a + ((dst >> 8) & 255) * inv + 127) / 255;
-    let b = ((src & 255) * a + (dst & 255) * inv + 127) / 255;
+    let vr = ((src >> 16) & 255) * a + ((dst >> 16) & 255) * inv + 128;
+    let vg = ((src >> 8) & 255) * a + ((dst >> 8) & 255) * inv + 128;
+    let vb = (src & 255) * a + (dst & 255) * inv + 128;
+    let r = (vr + (vr >> 8)) >> 8;
+    let g = (vg + (vg >> 8)) >> 8;
+    let b = (vb + (vb >> 8)) >> 8;
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
@@ -55,6 +60,9 @@ impl Renderer {
         wall.try_reserve_exact(n).ok()?;
         back.resize(n, 0);
         wall.resize(n, 0);
+        let mut row_scratch = Vec::new();
+        row_scratch.try_reserve_exact(w as usize).ok()?;
+        row_scratch.resize(w as usize, 0);
         Some(Self {
             w,
             h,
@@ -65,11 +73,13 @@ impl Renderer {
             native_w: w,
             native_h: h,
             quality: ScaleQuality::Bilinear,
+            grade: Grade::default(),
             lut: ColorLut::new(Grade::default()),
             graded: false,
             keep_aspect: true,
-            out: Vec::new(),
+            row_scratch,
             place: Placement { x: 0, y: 0, w: w as u32, h: h as u32 },
+            plan: None,
         })
     }
 
@@ -92,11 +102,17 @@ impl Renderer {
     }
 
     pub fn set_output(&mut self, quality: ScaleQuality, grade: Grade, keep_aspect: bool) {
+        let aspect_changed = self.keep_aspect != keep_aspect;
         self.quality = quality;
-        self.graded = !grade.is_identity();
-        self.lut = ColorLut::new(grade);
+        if self.grade != grade {
+            self.grade = grade;
+            self.graded = !grade.is_identity();
+            self.lut = ColorLut::new(grade);
+        }
         self.keep_aspect = keep_aspect;
-        self.update_output_mode();
+        if aspect_changed {
+            self.update_output_mode();
+        }
     }
 
     fn scaling(&self) -> bool {
@@ -108,6 +124,11 @@ impl Renderer {
             letterbox(self.w as u32, self.h as u32, self.native_w as u32, self.native_h as u32)
         } else {
             Placement { x: 0, y: 0, w: self.native_w as u32, h: self.native_h as u32 }
+        };
+        self.plan = if self.scaling() {
+            Some(ScalePlan::new(self.w as usize, self.h as usize, self.place.w as usize, self.place.h as usize))
+        } else {
+            None
         };
         // Clear the whole scanout once so letterbox bars are black, not stale pixels.
         for y in 0..self.native_h as usize {
@@ -183,13 +204,27 @@ impl Renderer {
 
     fn fill_rounded(&mut self, r: Rect, rad: i32, clip: &Rect, color: u32, alpha: u32) {
         let vis = self.clip(r).intersect(clip);
-        if vis.is_empty() {
+        if vis.is_empty() || alpha == 0 {
             return;
         }
+        let solid_col = color | 0xFF00_0000;
+        let vw = vis.w as usize;
         for y in vis.y..vis.bottom() {
             let o = (y * self.w) as usize;
+            let ly = y - r.y;
+            if rad <= 0 || (ly >= rad && ly < r.h - rad) {
+                let row = &mut self.back[o + vis.x as usize..o + vis.x as usize + vw];
+                if alpha >= 255 {
+                    row.fill(solid_col);
+                } else {
+                    for px in row.iter_mut() {
+                        *px = blend(*px, color, alpha);
+                    }
+                }
+                continue;
+            }
             for x in vis.x..vis.right() {
-                let cov = Self::corner_cov(x - r.x, y - r.y, r.w, r.h, rad);
+                let cov = Self::corner_cov(x - r.x, ly, r.w, r.h, rad);
                 if cov == 0 {
                     continue;
                 }
@@ -230,36 +265,54 @@ impl Renderer {
             return;
         }
         let data = content.pool.data.lock();
+        let sx0 = (vis.x - dst.x) as usize;
+        let vis_w = vis.w as usize;
         for y in vis.y..vis.bottom() {
             let sy = (y - dst.y) as usize;
-            let row_base = content.offset_words + sy * content.stride_words;
-            let dro = (y * self.w) as usize;
-            for x in vis.x..vis.right() {
-                let sx = (x - dst.x) as usize;
-                let si = row_base + sx;
-                if si >= data.len() {
-                    continue;
-                }
-                let s = data[si];
-                let di = dro + x as usize;
-                if content.has_alpha {
+            let row_base = content.offset_words + sy * content.stride_words + sx0;
+            if row_base >= data.len() {
+                continue;
+            }
+            let count = (data.len() - row_base).min(vis_w);
+            let dro = (y * self.w + vis.x) as usize;
+            let src_row = &data[row_base..row_base + count];
+            let dst_row = &mut self.back[dro..dro + count];
+            if content.has_alpha {
+                for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
                     let a = s >> 24;
-                    self.back[di] = if a == 255 { s } else { blend(self.back[di], s, a) };
-                } else {
-                    self.back[di] = s | 0xFF00_0000;
+                    if a == 255 {
+                        *d = s;
+                    } else if a != 0 {
+                        *d = blend(*d, s, a);
+                    }
+                }
+            } else {
+                for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                    *d = s | 0xFF00_0000;
                 }
             }
         }
     }
 
     fn draw_shadow(&mut self, f: Rect, clip: &Rect, strong: bool) {
-        // Soft, short drop shadow like Orbital (no wide glow).
+        // Soft, short drop shadow like Orbital (only the 4 outer border strips around `f`).
         let layers = if strong { 5 } else { 3 };
+        let a = if strong { 14 } else { 9 };
         for i in 0..layers {
             let g = layers - i;
-            let a = if strong { 14 } else { 9 };
             let r = Rect::new(f.x - g + 1, f.y - g + 3, f.w + 2 * g - 2, f.h + 2 * g);
-            self.fill_alpha(r, clip, 0x000000, a);
+            if f.y > r.y {
+                self.fill_alpha(Rect::new(r.x, r.y, r.w, f.y - r.y), clip, 0x000000, a);
+            }
+            if r.bottom() > f.bottom() {
+                self.fill_alpha(Rect::new(r.x, f.bottom(), r.w, r.bottom() - f.bottom()), clip, 0x000000, a);
+            }
+            if f.x > r.x {
+                self.fill_alpha(Rect::new(r.x, f.y, f.x - r.x, f.h), clip, 0x000000, a);
+            }
+            if r.right() > f.right() {
+                self.fill_alpha(Rect::new(f.right(), f.y, r.right() - f.right(), f.h), clip, 0x000000, a);
+            }
         }
     }
 
@@ -298,12 +351,31 @@ impl Renderer {
         if r.is_empty() {
             return;
         }
-        if !self.scaling() && !self.graded {
-            for y in r.y..r.bottom() {
-                unsafe {
-                    let src = self.back.as_ptr().add((y * self.w + r.x) as usize);
-                    let dst = self.fb.add(y as usize * self.fb_pitch_px + r.x as usize);
-                    core::ptr::copy_nonoverlapping(src, dst, r.w as usize);
+        if !self.scaling() {
+            let rw = r.w as usize;
+            if !self.graded {
+                for y in r.y..r.bottom() {
+                    unsafe {
+                        let src = self.back.as_ptr().add((y * self.w + r.x) as usize);
+                        let dst = self.fb.add(y as usize * self.fb_pitch_px + r.x as usize);
+                        core::ptr::copy_nonoverlapping(src, dst, rw);
+                    }
+                }
+            } else {
+                if self.row_scratch.len() < rw {
+                    self.row_scratch.resize(rw, 0);
+                }
+                let scratch = &mut self.row_scratch[..rw];
+                for y in r.y..r.bottom() {
+                    let off = (y * self.w + r.x) as usize;
+                    let src_row = &self.back[off..off + rw];
+                    for (d, &px) in scratch.iter_mut().zip(src_row.iter()) {
+                        *d = self.lut.apply(px);
+                    }
+                    unsafe {
+                        let dst = self.fb.add(y as usize * self.fb_pitch_px + r.x as usize);
+                        core::ptr::copy_nonoverlapping(scratch.as_ptr(), dst, rw);
+                    }
                 }
             }
             return;
@@ -316,30 +388,82 @@ impl Renderer {
         let sy1 = ((r.bottom() + 1).min(self.h)) as u64;
         let (dw, dh) = (p.w as u64, p.h as u64);
         let (sw, sh) = (self.w as u64, self.h as u64);
-        let dx0 = (p.x as u64 + sx0 * dw / sw).min(self.native_w as u64);
-        let dx1 = (p.x as u64 + (sx1 * dw + sw - 1) / sw).min(self.native_w as u64);
-        let dy0 = (p.y as u64 + sy0 * dh / sh).min(self.native_h as u64);
-        let dy1 = (p.y as u64 + (sy1 * dh + sh - 1) / sh).min(self.native_h as u64);
+        let max_dx = (p.x as u64 + dw).min(self.native_w as u64);
+        let max_dy = (p.y as u64 + dh).min(self.native_h as u64);
+        let dx0 = (p.x as u64 + sx0 * dw / sw).min(max_dx);
+        let dx1 = (p.x as u64 + (sx1 * dw + sw - 1) / sw).min(max_dx);
+        let dy0 = (p.y as u64 + sy0 * dh / sh).min(max_dy);
+        let dy1 = (p.y as u64 + (sy1 * dh + sh - 1) / sh).min(max_dy);
         if dx1 <= dx0 || dy1 <= dy0 {
             return;
         }
-        let need = (p.w * p.h) as usize;
-        if self.out.len() != need {
-            self.out.clear();
-            if self.out.try_reserve_exact(need).is_err() {
-                return;
-            }
-            self.out.resize(need, 0);
+        let (row0, row1) = ((dy0 - p.y as u64) as usize, (dy1 - p.y as u64).min(p.h as u64) as usize);
+        let (c0, c1) = ((dx0 - p.x as u64) as usize, (dx1 - p.x as u64).min(p.w as u64) as usize);
+        if c1 <= c0 || row1 <= row0 {
+            return;
         }
-        let (row0, row1) = ((dy0 - p.y as u64) as usize, (dy1 - p.y as u64) as usize);
-        legacy_lib_display::scale_rows(&self.back, self.w as usize, self.h as usize, &mut self.out, p.w as usize, p.h as usize, row0, row1, self.quality);
-        let (c0, c1) = ((dx0 - p.x as u64) as usize, (dx1 - p.x as u64) as usize);
-        for oy in row0..row1 {
-            let row = &self.out[oy * p.w as usize..(oy + 1) * p.w as usize];
-            let dst_y = p.y as usize + oy;
-            for ox in c0..c1 {
-                let px = if self.graded { self.lut.apply(row[ox]) } else { row[ox] };
-                unsafe { self.fb.add(dst_y * self.fb_pitch_px + p.x as usize + ox).write(px) };
+        let cw = c1 - c0;
+        if self.row_scratch.len() < cw {
+            self.row_scratch.resize(cw, 0);
+        }
+        let plan = self.plan.get_or_insert_with(|| {
+            ScalePlan::new(self.w as usize, self.h as usize, p.w as usize, p.h as usize)
+        });
+        let sw_u = plan.sw;
+        let scratch = &mut self.row_scratch[..cw];
+        match self.quality {
+            ScaleQuality::Nearest => {
+                let sx_slice = &plan.nx_map[c0..c1];
+                for oy in row0..row1 {
+                    let sy = plan.ny_map[oy];
+                    let srow = &self.back[sy * sw_u..sy * sw_u + sw_u];
+                    if !self.graded {
+                        for (d, &sx) in scratch.iter_mut().zip(sx_slice.iter()) {
+                            *d = srow[sx];
+                        }
+                    } else {
+                        for (d, &sx) in scratch.iter_mut().zip(sx_slice.iter()) {
+                            *d = self.lut.apply(srow[sx]);
+                        }
+                    }
+                    let dst_y = p.y as usize + oy;
+                    unsafe {
+                        let dst = self.fb.add(dst_y * self.fb_pitch_px + p.x as usize + c0);
+                        core::ptr::copy_nonoverlapping(scratch.as_ptr(), dst, cw);
+                    }
+                }
+            }
+            ScaleQuality::Bilinear => {
+                let xt_slice = &plan.bx_taps[c0..c1];
+                for oy in row0..row1 {
+                    let (y_0, y_1, wy) = plan.by_taps[oy];
+                    let inv_wy = 256 - wy;
+                    let r0 = &self.back[y_0 * sw_u..y_0 * sw_u + sw_u];
+                    let r1 = &self.back[y_1 * sw_u..y_1 * sw_u + sw_u];
+                    for (d, &(x_0, x_1, wx)) in scratch.iter_mut().zip(xt_slice.iter()) {
+                        let inv_wx = 256 - wx;
+                        let p00 = r0[x_0];
+                        let p10 = r0[x_1];
+                        let p01 = r1[x_0];
+                        let p11 = r1[x_1];
+                        let top_r = ((p00 >> 16) & 0xFF) * inv_wx + ((p10 >> 16) & 0xFF) * wx;
+                        let bot_r = ((p01 >> 16) & 0xFF) * inv_wx + ((p11 >> 16) & 0xFF) * wx;
+                        let cr = ((top_r * inv_wy + bot_r * wy + 32768) >> 16).min(255);
+                        let top_g = ((p00 >> 8) & 0xFF) * inv_wx + ((p10 >> 8) & 0xFF) * wx;
+                        let bot_g = ((p01 >> 8) & 0xFF) * inv_wx + ((p11 >> 8) & 0xFF) * wx;
+                        let cg = ((top_g * inv_wy + bot_g * wy + 32768) >> 16).min(255);
+                        let top_b = (p00 & 0xFF) * inv_wx + (p10 & 0xFF) * wx;
+                        let bot_b = (p01 & 0xFF) * inv_wx + (p11 & 0xFF) * wx;
+                        let cb = ((top_b * inv_wy + bot_b * wy + 32768) >> 16).min(255);
+                        let px = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                        *d = if self.graded { self.lut.apply(px) } else { px };
+                    }
+                    let dst_y = p.y as usize + oy;
+                    unsafe {
+                        let dst = self.fb.add(dst_y * self.fb_pitch_px + p.x as usize + c0);
+                        core::ptr::copy_nonoverlapping(scratch.as_ptr(), dst, cw);
+                    }
+                }
             }
         }
     }
@@ -356,18 +480,30 @@ impl Renderer {
         }
     }
 
-    /// Composite one damage rectangle: wallpaper -> windows (bottom to top) -> dock overlay hook.
+    /// Composite one damage rectangle: wallpaper -> desktop layer -> windows (bottom to top).
     pub fn composite(
         &mut self,
         scene: &Scene,
         clients: &BTreeMap<u32, Client>,
         damage: Rect,
     ) {
+        self.composite_with_desktop(scene, clients, damage, |_, _| {});
+    }
+
+    /// Composite one damage rectangle with a desktop overlay hook painted before windows.
+    pub fn composite_with_desktop(
+        &mut self,
+        scene: &Scene,
+        clients: &BTreeMap<u32, Client>,
+        damage: Rect,
+        desktop: impl FnOnce(&mut Self, &Rect),
+    ) {
         let clip = self.clip(damage);
         if clip.is_empty() {
             return;
         }
         self.restore_wallpaper(clip);
+        desktop(self, &clip);
         for w in scene.windows.iter() {
             if !w.mapped || w.minimized {
                 continue;

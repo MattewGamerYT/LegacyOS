@@ -12,10 +12,12 @@
 
 pub mod a11y;
 pub mod apps;
+pub mod browsy;
 pub mod client;
 pub mod compositor;
 pub mod display;
 pub mod files;
+pub mod gputest;
 pub mod icons;
 pub mod render;
 pub mod server;

@@ -23,6 +23,7 @@ use legacy_lib_wayland::*;
 
 use crate::arch::{self, KERNEL_TICKS};
 use crate::hal::HardwareProfile;
+use legacy_lib_fm::{self as fm, Kind};
 
 struct Running {
     client_id: u32,
@@ -34,33 +35,75 @@ struct Running {
     configured: (i32, i32),
 }
 
+struct DesktopItem {
+    name: String,
+    path: String,
+    is_dir: bool,
+    kind: Kind,
+    rect: Rect,
+}
+
 struct Launcher {
     open: bool,
 }
 
-const APPS: [(&str, &str); 6] = [
-    ("terminal", "Terminal"),
-    ("files", "Files"),
-    ("editor", "Text Editor"),
-    ("monitor", "System Monitor"),
-    ("settings", "Settings"),
-    ("about", "About"),
+#[derive(Clone, Debug)]
+struct DesktopMenu {
+    x: i32,
+    y: i32,
+    target_idx: Option<usize>,
+}
+
+const DESKTOP_BG_ACTIONS: &[&str] = &[
+    "New File",
+    "New Folder",
+    "Open Terminal",
+    "Open Files",
+    "Open Browsy",
+    "Open Code Studio",
+    "Display Settings",
+    "Refresh Desktop",
 ];
 
-fn make_app(id: &str, arg: Option<&str>) -> Option<Box<dyn App>> {
+const DESKTOP_ICON_ACTIONS: &[&str] = &[
+    "Open",
+    "Edit in Code Studio",
+    "Delete",
+    "New File",
+    "Refresh Desktop",
+];
+
+const APPS: [(&str, &str); 8] = [
+    ("terminal", "Terminal"),
+    ("files", "Files"),
+    ("editor", "Code Studio"),
+    ("browsy", "Browsy Browser"),
+    ("gputest", "Graphics Tester"),
+    ("monitor", "System Monitor"),
+    ("settings", "Settings"),
+    ("about", "About LegacyOS"),
+];
+
+fn make_app(id: &str, arg: Option<&str>, hw_profile: HardwareProfile, home_dir: &str) -> Option<Box<dyn App>> {
     Some(match id {
         "terminal" => Box::new(Terminal::new()),
-        "files" => Box::new(Files::new()),
+        "files" => Box::new(Files::new_at(Some(arg.unwrap_or(home_dir)))),
         "editor" => {
             // Reopen the file last edited (set by Files or by `sysrc de_last_file=...`), else the motd.
-            let last = settings::cfg_get("de_last_file").map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && crate::vfs::VFS.lock().exists(v));
-            let p = arg.map(String::from).or(last).unwrap_or_else(|| String::from("/etc/motd"));
-            settings::cfg_set("de_last_file", &p);
+            let last = settings::cfg_get("de_last_file")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && crate::vfs::VFS.lock().exists(v));
+            let p = arg.map(String::from).or_else(|| last.clone()).unwrap_or_else(|| String::from("/etc/motd"));
+            if last.as_deref() != Some(p.as_str()) {
+                settings::cfg_set_vfs_only("de_last_file", &p);
+            }
             Box::new(Editor::new(&p))
         }
+        "browsy" => Box::new(super::browsy::Browsy::new()),
+        "gputest" => Box::new(super::gputest::GpuTester::new()),
         "monitor" => Box::new(Monitor::new()),
-        "settings" => Box::new(Settings::new()),
-        "about" => Box::new(About),
+        "settings" => Box::new(Settings::new(hw_profile)),
+        "about" => Box::new(About::new()),
         _ => return None,
     })
 }
@@ -91,6 +134,19 @@ pub struct Shell {
     last_raw: (i64, i64),
     fps: FpsMeter,
     native: (u32, u32),
+    hw_profile: HardwareProfile,
+    home_dir: String,
+    desktop_dir: String,
+    desktop_items: Vec<DesktopItem>,
+    desktop_epoch: u64,
+    selected_desktop: Option<usize>,
+    hovered_desktop: Option<usize>,
+    last_desktop_click: (usize, u64),
+    desktop_menu: Option<DesktopMenu>,
+    cached_tz: (i32, String),
+    cached_tz_epoch: u64,
+    cached_rtc: crate::acpi::RtcDateTime,
+    last_rtc_poll_tick: u64,
 }
 
 fn dock_rect(sw: i32, sh: i32) -> Rect {
@@ -104,6 +160,15 @@ fn launcher_btn(sh: i32) -> Rect {
 fn launcher_menu(sh: i32) -> Rect {
     let h = APPS.len() as i32 * 30 + 52;
     Rect::new(0, sh - DOCK_H - h, 220, h)
+}
+
+fn desktop_menu_rect(m: &DesktopMenu, sw: i32, sh: i32) -> Rect {
+    let count = if m.target_idx.is_some() { DESKTOP_ICON_ACTIONS.len() } else { DESKTOP_BG_ACTIONS.len() };
+    let w = 196;
+    let h = count as i32 * 26 + 8;
+    let x = m.x.clamp(4, (sw - w - 4).max(4));
+    let y = m.y.clamp(4, (sh - DOCK_H - h - 4).max(4));
+    Rect::new(x, y, w, h)
 }
 
 /// Power actions offered at the bottom of the start menu.
@@ -126,13 +191,159 @@ fn power_buttons(menu: Rect) -> [(Rect, PowerAction, &'static str); 2] {
 
 impl Shell {
     fn spawn(&mut self, id: &str, arg: Option<&str>) {
-        let Some(app) = make_app(id, arg) else { return };
+        let Some(app) = make_app(id, arg, self.hw_profile, &self.home_dir) else { return };
         let cid = self.next_client;
         self.next_client += 1;
         self.servers.insert(cid, Client::new(cid, id, (self.r.w, self.r.h)));
         let mut conn = Connection::new(cid);
         conn.start_handshake();
         self.running.push(Running { client_id: cid, conn, win: None, app, handshake_done: false, surface_mapped: false, configured: (0, 0) });
+    }
+
+    fn layout_desktop_items(&mut self) {
+        let max_y = (self.r.h - DOCK_H - 12).max(120);
+        let (cell_w, cell_h, pad_x, pad_y) = (84, 84, 18, 18);
+        let mut x = pad_x;
+        let mut y = pad_y;
+        for item in self.desktop_items.iter_mut() {
+            if y + cell_h > max_y && y > pad_y {
+                y = pad_y;
+                x += cell_w + 10;
+            }
+            item.rect = Rect::new(x, y, cell_w, cell_h);
+            y += cell_h + 8;
+        }
+    }
+
+    fn sync_desktop_items(&mut self) {
+        let ep = crate::vfs::mod_epoch();
+        if ep == self.desktop_epoch {
+            return;
+        }
+        self.desktop_epoch = ep;
+        let index = crate::vfs::VFS.lock().list_entries();
+        let mut list = fm::list_dir(&index, &self.desktop_dir);
+        list.retain(|e| !e.name.starts_with('.'));
+        fm::sort_entries(&mut list, fm::Sort::default());
+        let old_selected_path = self
+            .selected_desktop
+            .and_then(|i| self.desktop_items.get(i))
+            .map(|it| it.path.clone());
+        self.desktop_items = list
+            .into_iter()
+            .map(|e| DesktopItem {
+                name: e.name,
+                path: e.path,
+                is_dir: e.is_dir,
+                kind: e.kind,
+                rect: Rect::default(),
+            })
+            .collect();
+        self.layout_desktop_items();
+        self.selected_desktop = old_selected_path.and_then(|p| self.desktop_items.iter().position(|it| it.path == p));
+        if self.hovered_desktop.map_or(false, |i| i >= self.desktop_items.len()) {
+            self.hovered_desktop = None;
+        }
+        let (w, h) = (self.r.w, (self.r.h - DOCK_H).max(0));
+        self.scene.add_damage(Rect::new(0, 0, w, h));
+    }
+
+    fn desktop_item_at(&self, mx: i32, my: i32) -> Option<usize> {
+        self.desktop_items.iter().position(|it| it.rect.contains(mx, my))
+    }
+
+    fn close_desktop_menu(&mut self) {
+        if let Some(m) = self.desktop_menu.take() {
+            let r = desktop_menu_rect(&m, self.r.w, self.r.h);
+            self.scene.add_damage(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4));
+        }
+    }
+
+    fn next_free_desktop_path(&self, stem: &str, ext: &str) -> String {
+        let v = crate::vfs::VFS.lock();
+        for i in 1..=99u32 {
+            let suffix = if i == 1 { String::new() } else { format!("_{}", i) };
+            let p = if ext.is_empty() {
+                format!("{}/{}{}", self.desktop_dir, stem, suffix)
+            } else {
+                format!("{}/{}{}.{}", self.desktop_dir, stem, suffix, ext)
+            };
+            if !v.exists(&p) {
+                return p;
+            }
+        }
+        format!("{}/{}.{}", self.desktop_dir, stem, ext)
+    }
+
+    fn trigger_desktop_menu_action(&mut self, idx: usize, target_idx: Option<usize>) {
+        if let Some(ti) = target_idx {
+            let item = self.desktop_items.get(ti).map(|it| (it.is_dir, it.kind, it.path.clone()));
+            match DESKTOP_ICON_ACTIONS.get(idx).copied() {
+                Some("Open") => {
+                    if let Some((is_dir, kind, path)) = item {
+                        if is_dir {
+                            self.spawn("files", Some(&path));
+                        } else if kind == Kind::Executable {
+                            self.pending_tasks.push(format!("run {}", path));
+                        } else {
+                            self.spawn("editor", Some(&path));
+                        }
+                    }
+                }
+                Some("Edit in Code Studio") => {
+                    if let Some((is_dir, _, path)) = item {
+                        if !is_dir {
+                            self.spawn("editor", Some(&path));
+                        }
+                    }
+                }
+                Some("Delete") => {
+                    if let Some((_, _, path)) = item {
+                        let _ = crate::vfs::VFS.lock().remove(&path);
+                        let _ = crate::persist::sync_vfs();
+                        self.sync_desktop_items();
+                    }
+                }
+                Some("New File") => {
+                    let p = self.next_free_desktop_path("untitled", "txt");
+                    crate::vfs::VFS.lock().write(&p, Vec::new());
+                    let _ = crate::persist::sync_vfs();
+                    self.sync_desktop_items();
+                    self.spawn("editor", Some(&p));
+                }
+                Some("Refresh Desktop") => {
+                    self.desktop_epoch = 0;
+                    self.sync_desktop_items();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match DESKTOP_BG_ACTIONS.get(idx).copied() {
+            Some("New File") => {
+                let p = self.next_free_desktop_path("untitled", "txt");
+                crate::vfs::VFS.lock().write(&p, Vec::new());
+                let _ = crate::persist::sync_vfs();
+                self.sync_desktop_items();
+                self.spawn("editor", Some(&p));
+            }
+            Some("New Folder") => {
+                let p = self.next_free_desktop_path("NewFolder", "");
+                let _ = crate::vfs::VFS.lock().mkdir(&p);
+                let _ = crate::persist::sync_vfs();
+                self.sync_desktop_items();
+            }
+            Some("Open Terminal") => self.spawn("terminal", None),
+            Some("Open Files") => self.spawn("files", None),
+            Some("Open Browsy") => self.spawn("browsy", None),
+            Some("Open Code Studio") => self.spawn("editor", None),
+            Some("Display Settings") => self.spawn("settings", None),
+            Some("Refresh Desktop") => {
+                self.desktop_epoch = 0;
+                self.sync_desktop_items();
+            }
+            _ => {}
+        }
     }
 
     /// Drives the protocol: client -> server bytes, server processing, server -> client bytes.
@@ -306,6 +517,7 @@ impl Shell {
     fn handle_pointer(&mut self) {
         // Apply the user's speed/acceleration to the raw movement, then publish the new position.
         let (rdx, rdy) = arch::take_mouse_delta();
+        let wheel_dz = arch::take_mouse_scroll();
         let (mut nx, mut ny, btns, _) = arch::mouse_snapshot();
         if rdx != 0 || rdy != 0 {
             let s = self.a11y.settings;
@@ -329,6 +541,7 @@ impl Shell {
         // A press+release between two frames still yields a press edge (and a release edge).
         let left_down = pressed & 1 != 0;
         let left_up = released & 1 != 0;
+        let right_down = pressed & 2 != 0;
         // Effective held state for drags: held now, or pressed this frame.
         let left_held = btns & 1 != 0;
 
@@ -367,6 +580,18 @@ impl Shell {
         let _ = in_dock;
 
         if left_down {
+            // Desktop right-click context menu hit test
+            if let Some(dm) = self.desktop_menu.clone() {
+                let mr = desktop_menu_rect(&dm, sw, sh);
+                if mr.contains(mx, my) {
+                    let row = ((my - mr.y - 4) / 26).max(0) as usize;
+                    let target_idx = dm.target_idx;
+                    self.close_desktop_menu();
+                    self.trigger_desktop_menu_action(row, target_idx);
+                    return;
+                }
+                self.close_desktop_menu();
+            }
             // Launcher menu
             if self.launcher.open {
                 let menu = launcher_menu(sh);
@@ -436,18 +661,110 @@ impl Shell {
             } else if !dock_rect(sw, sh).contains(mx, my) {
                 self.set_focus(None);
                 self.scene.add_damage(dock_rect(sw, sh));
+                let prev_sel = self.selected_desktop;
+                if let Some(idx) = self.desktop_item_at(mx, my) {
+                    let now_ticks = KERNEL_TICKS.load(Ordering::Relaxed);
+                    let is_dbl = self.last_desktop_click.0 == idx
+                        && now_ticks.saturating_sub(self.last_desktop_click.1) <= 50;
+                    if prev_sel != Some(idx) {
+                        if let Some(old) = prev_sel.and_then(|i| self.desktop_items.get(i)) {
+                            self.scene.add_damage(old.rect);
+                        }
+                        self.selected_desktop = Some(idx);
+                        self.scene.add_damage(self.desktop_items[idx].rect);
+                    }
+                    if is_dbl {
+                        self.last_desktop_click = (usize::MAX, 0);
+                        let (is_dir, kind, path) = {
+                            let it = &self.desktop_items[idx];
+                            (it.is_dir, it.kind, it.path.clone())
+                        };
+                        if is_dir {
+                            self.spawn("files", Some(&path));
+                        } else if kind == Kind::Executable {
+                            self.pending_tasks.push(format!("run {}", path));
+                        } else {
+                            self.spawn("editor", Some(&path));
+                        }
+                    } else {
+                        self.last_desktop_click = (idx, now_ticks);
+                    }
+                } else if let Some(old) = prev_sel {
+                    self.selected_desktop = None;
+                    self.last_desktop_click = (usize::MAX, 0);
+                    if let Some(it) = self.desktop_items.get(old) {
+                        self.scene.add_damage(it.rect);
+                    }
+                }
             }
+        } else if right_down {
+            if self.launcher.open {
+                self.launcher.open = false;
+                self.scene.add_damage(menu_damage(sh));
+            }
+            self.close_desktop_menu();
+            if let Some(i) = self.scene.window_at(mx, my) {
+                // Focus/raise the window on right-click and let BUTTON_RIGHT pass to the client app.
+                let key = self.scene.windows[i].key;
+                self.set_focus(Some(key));
+                self.scene.add_damage(dock_rect(sw, sh));
+            } else if !dock_rect(sw, sh).contains(mx, my) {
+                self.set_focus(None);
+                self.scene.add_damage(dock_rect(sw, sh));
+                let target_idx = self.desktop_item_at(mx, my);
+                if target_idx != self.selected_desktop {
+                    if let Some(old) = self.selected_desktop.and_then(|i| self.desktop_items.get(i)) {
+                        self.scene.add_damage(old.rect);
+                    }
+                    self.selected_desktop = target_idx;
+                    if let Some(ni) = target_idx.and_then(|i| self.desktop_items.get(i)) {
+                        self.scene.add_damage(ni.rect);
+                    }
+                }
+                let dm = DesktopMenu { x: mx, y: my, target_idx };
+                let r = desktop_menu_rect(&dm, sw, sh);
+                self.desktop_menu = Some(dm);
+                self.scene.add_damage(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4));
+                return;
+            }
+        } else if moved && self.desktop_menu.is_some() {
+            if let Some(dm) = self.desktop_menu.clone() {
+                let r = desktop_menu_rect(&dm, sw, sh);
+                if r.contains(mx, my) {
+                    self.scene.add_damage(r);
+                }
+            }
+        } else if moved && !in_dock && !self.launcher.open && self.scene.window_at(mx, my).is_none() {
+            let new_hov = self.desktop_item_at(mx, my);
+            if new_hov != self.hovered_desktop {
+                if let Some(old) = self.hovered_desktop.and_then(|i| self.desktop_items.get(i)) {
+                    self.scene.add_damage(old.rect);
+                }
+                if let Some(new_i) = new_hov.and_then(|i| self.desktop_items.get(i)) {
+                    self.scene.add_damage(new_i.rect);
+                }
+                self.hovered_desktop = new_hov;
+            }
+        } else if moved && self.hovered_desktop.is_some() {
+            if let Some(old) = self.hovered_desktop.and_then(|i| self.desktop_items.get(i)) {
+                self.scene.add_damage(old.rect);
+            }
+            self.hovered_desktop = None;
         }
 
         // Pointer routing to client under cursor
-        let target = self.scene.window_at(mx, my).and_then(|i| {
-            let w = &self.scene.windows[i];
-            if w.hit(mx, my) == Hit::Client {
-                Some((w.key, w.content_rect()))
-            } else {
-                None
-            }
-        });
+        let target = if self.desktop_menu.is_some() {
+            None
+        } else {
+            self.scene.window_at(mx, my).and_then(|i| {
+                let w = &self.scene.windows[i];
+                if w.hit(mx, my) == Hit::Client {
+                    Some((w.key, w.content_rect()))
+                } else {
+                    None
+                }
+            })
+        };
         let prev = self.scene.pointer_focus;
         let tkey = target.map(|t| t.0);
         if prev != tkey {
@@ -484,6 +801,11 @@ impl Shell {
                     }
                 }
             }
+            if wheel_dz != 0 {
+                self.send_input(k, |c, seat| {
+                    c.send(Message::new(seat, evt::POINTER_AXIS).u32(t).u32(AXIS_VERTICAL).i32(wheel_dz));
+                });
+            }
         }
         let _ = left_up;
     }
@@ -498,6 +820,7 @@ impl Shell {
             }
             wallpaper::render(&mut self.r.wallpaper, nw, nh, self.wallpaper_idx);
             self.scene.resize_output(nw, nh);
+            self.layout_desktop_items();
             let wa = self.scene.work_area();
             for i in 0..self.scene.windows.len() {
                 let (f, key, maxed) = (self.scene.windows[i].frame, self.scene.windows[i].key, self.scene.windows[i].maximized);
@@ -690,7 +1013,12 @@ impl Shell {
             let (mut w, mut h) = (win.width, win.height);
             let mut repaint = false;
             let mut closing = false;
-            while let Some(ev) = run.conn.events.pop_front() {
+            while let Some(mut ev) = run.conn.events.pop_front() {
+                if matches!(ev, InputEvent::PointerMotion { .. }) {
+                    while matches!(run.conn.events.front(), Some(InputEvent::PointerMotion { .. })) {
+                        ev = run.conn.events.pop_front().unwrap();
+                    }
+                }
                 match ev {
                     InputEvent::CloseRequested => closing = true,
                     InputEvent::Configure { w: nw, h: nh, .. } => {
@@ -733,9 +1061,9 @@ impl Shell {
             client::pump(&mut run.conn, srv);
         }
 
-        // Terminal commands go through the real kernel command engine.
+        // Terminal commands, Code Studio builds, and About Hub actions go through the real kernel engine.
         let mut cmds: Vec<(usize, String)> = Vec::new();
-        let mut runs: Vec<(usize, String)> = Vec::new();
+        let mut runs: Vec<(usize, String, legacy_lib_cc::Language)> = Vec::new();
         for (i, run) in self.running.iter_mut().enumerate() {
             if run.app.id() == "terminal" {
                 if let Some(t) = downcast_terminal(&mut run.app) {
@@ -746,8 +1074,8 @@ impl Shell {
             }
             if run.app.id() == "editor" {
                 if let Some(e) = downcast_editor(&mut run.app) {
-                    if let Some(p) = e.run_request.take() {
-                        runs.push((i, p));
+                    if let Some((p, lang)) = e.run_request.take() {
+                        runs.push((i, p, lang));
                     }
                 }
             }
@@ -773,17 +1101,42 @@ impl Shell {
                     }
                 }
             }
+            if run.app.id() == "about" {
+                if let Some(a) = downcast_about(&mut run.app) {
+                    if let Some((id, arg)) = a.spawn_request.take() {
+                        spawn_list.push((String::from(id), arg));
+                    }
+                    if let Some(c) = a.cmd_request.take() {
+                        cmds.push((i, c));
+                    }
+                }
+            }
         }
         if let Some(cfg) = new_display {
-            self.apply_display(cfg);
-        }
-        for (i, src) in runs {
-            // Compile with `lc`, then run the produced executable through the normal loader.
-            let out_path = alloc::format!("/tmp/{}.ex", src.rsplit('/').next().unwrap_or("prog").trim_end_matches(".leg"));
-            let mut text = run_captured(&alloc::format!("lc {} {}", src, out_path), rsdp, tsc, prof, session);
-            if !text.contains("error") && !text.contains("cannot") {
-                text.push_str(&run_captured(&alloc::format!("run {}", out_path), rsdp, tsc, prof, session));
+            if cfg != self.display {
+                self.apply_display(cfg);
             }
+        }
+        for (i, src, lang) in runs {
+            let text = if lang == legacy_lib_cc::Language::Python {
+                run_captured(&alloc::format!("py {}", src), rsdp, tsc, prof, session)
+            } else {
+                let fname = src.rsplit('/').next().unwrap_or("prog");
+                let stem = fname.strip_suffix(lang.ext()).unwrap_or(fname);
+                let out_path = alloc::format!("/tmp/{}.ex", stem);
+                let compiler = match lang {
+                    legacy_lib_cc::Language::C => "cc",
+                    legacy_lib_cc::Language::Cpp => "cppc",
+                    legacy_lib_cc::Language::Rust => "rustc",
+                    legacy_lib_cc::Language::Asm => "asm",
+                    legacy_lib_cc::Language::Leg | legacy_lib_cc::Language::Python => "lc",
+                };
+                let mut out = run_captured(&alloc::format!("{} {} {}", compiler, src, out_path), rsdp, tsc, prof, session);
+                if !out.contains("error") && !out.contains("Error") && !out.contains("cannot") {
+                    out.push_str(&run_captured(&alloc::format!("run {}", out_path), rsdp, tsc, prof, session));
+                }
+                out
+            };
             if let Some(run) = self.running.get_mut(i) {
                 if let Some(e) = downcast_editor(&mut run.app) {
                     e.set_run_output(&text);
@@ -796,9 +1149,21 @@ impl Shell {
                 if let Some(run) = self.running.get_mut(i) {
                     if let Some(t) = downcast_terminal(&mut run.app) {
                         t.push_output(&out);
+                    } else if let Some(a) = downcast_about(&mut run.app) {
+                        a.set_action_result(&out);
                     }
                 }
             }
+        }
+        for cmd in core::mem::take(&mut self.pending_tasks) {
+            let _ = run_captured(&cmd, rsdp, tsc, prof, session);
+        }
+        if crate::fb_console::take_tui_framebuffer_used() {
+            arch::clamp_mouse_bounds(self.native.0 as i64, self.native.1 as i64);
+            arch::set_raw_key_mode(true);
+            arch::drain_input_buffers();
+            let (w, h) = (self.r.w, self.r.h);
+            self.scene.add_damage(Rect::new(0, 0, w, h));
         }
         for (id, arg) in spawn_list {
             self.spawn(&id, arg.as_deref());
@@ -871,15 +1236,29 @@ impl Shell {
                 }
             }
         }
+        if let Some(ref dm) = self.desktop_menu {
+            let r = desktop_menu_rect(dm, sw, sh);
+            if !r.intersect(clip).is_empty() {
+                let acts = if dm.target_idx.is_some() { DESKTOP_ICON_ACTIONS } else { DESKTOP_BG_ACTIONS };
+                self.r.fill_rect_pub(Rect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), clip, 0x38383D);
+                self.r.fill_rect_pub(r, clip, 0x1E1E22);
+                for (i, &label) in acts.iter().enumerate() {
+                    let row = Rect::new(r.x + 3, r.y + 4 + i as i32 * 26, r.w - 6, 26);
+                    if row.contains(self.mouse.0, self.mouse.1) {
+                        self.r.fill_rounded_pub(row, 4, clip, 0x35589E, 255);
+                    }
+                    let col = if label == "Delete" { 0xFF7B7B } else { 0xF2F2F2 };
+                    self.r.draw_text(row.x + 10, row.y + 5, label, col, clip);
+                }
+            }
+        }
     }
 
     fn draw_tray(&mut self, clip: &Rect) {
         let (sw, sh) = (self.r.w, self.r.h);
         let y = sh - DOCK_H;
-        let dt = crate::acpi::read_cmos_rtc();
-        let tz = settings::cfg_get("tz_offset").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
-        let hh = (dt.hour as i32 + tz).rem_euclid(24);
-        let clock = format!("{:02}:{:02}", hh, dt.minute);
+        let loc = crate::acpi::apply_tz_offset(self.cached_rtc, self.cached_tz.0);
+        let clock = format!("{:02}:{:02}", loc.hour, loc.minute);
         let cx = sw - 5 * 8 - 12;
         self.r.draw_text(cx, y + 10, &clock, 0xF2F2F2, clip);
         if self.display.show_fps {
@@ -913,16 +1292,41 @@ impl Shell {
         if self.scene.damage.is_empty() {
             return;
         }
-        let rects: Vec<Rect> = self.scene.damage.rects().to_vec();
+        let raw_rects: Vec<Rect> = self.scene.damage.rects().to_vec();
         self.scene.damage.clear();
+        // Coalesce overlapping/adjacent damage rects so overlapping regions aren't composited/scaled twice.
+        let mut rects: Vec<Rect> = Vec::with_capacity(raw_rects.len());
+        let screen = Rect::new(0, 0, self.r.w, self.r.h);
+        for rr in raw_rects {
+            let rr = rr.intersect(&screen);
+            if rr.is_empty() {
+                continue;
+            }
+            let mut merged = false;
+            for existing in rects.iter_mut() {
+                if !existing.intersect(&rr).is_empty() {
+                    *existing = existing.union(&rr);
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                rects.push(rr);
+            }
+        }
         let cs = self.a11y.settings.cursor_scale as i32;
         let cursor_rect = Rect::new(self.mouse.0, self.mouse.1, CURSOR_W * cs / 100 + 2, CURSOR_H * cs / 100 + 2);
         for dr in rects {
-            let dr = dr.intersect(&Rect::new(0, 0, self.r.w, self.r.h));
+            let dr = dr.intersect(&screen);
             if dr.is_empty() {
                 continue;
             }
-            self.r.composite(&self.scene, &self.servers, dr);
+            let items = &self.desktop_items;
+            let sel = self.selected_desktop;
+            let hov = self.hovered_desktop;
+            self.r.composite_with_desktop(&self.scene, &self.servers, dr, |r, clip| {
+                draw_desktop_icons(r, clip, items, sel, hov);
+            });
             self.draw_shell(&dr);
             if !cursor_rect.intersect(&dr).is_empty() {
                 self.r.draw_cursor(self.mouse.0, self.mouse.1, &dr, cs as u32, self.a11y.settings.high_contrast);
@@ -942,6 +1346,67 @@ impl Shell {
             self.scene.add_damage(new);
             self.last_mouse = self.mouse;
         }
+    }
+}
+
+fn draw_desktop_icons(
+    r: &mut Renderer,
+    clip: &Rect,
+    items: &[DesktopItem],
+    selected: Option<usize>,
+    hovered: Option<usize>,
+) {
+    for (i, item) in items.iter().enumerate() {
+        if item.rect.intersect(clip).is_empty() {
+            continue;
+        }
+        let is_sel = selected == Some(i);
+        let is_hov = hovered == Some(i);
+        if is_sel {
+            r.fill_alpha_pub(item.rect, clip, 0x3D6FE0, 145);
+            r.fill_rect_pub(Rect::new(item.rect.x, item.rect.y, item.rect.w, 1), clip, 0x7FB0FF);
+            r.fill_rect_pub(Rect::new(item.rect.x, item.rect.bottom() - 1, item.rect.w, 1), clip, 0x7FB0FF);
+        } else if is_hov {
+            r.fill_alpha_pub(item.rect, clip, 0xFFFFFF, 36);
+        }
+        let ix = item.rect.x + (item.rect.w - 36) / 2;
+        let iy = item.rect.y + 8;
+        if item.is_dir {
+            r.fill_rounded_pub(Rect::new(ix, iy + 2, 16, 8), 2, clip, 0x4A90D9, 255);
+            r.fill_rounded_pub(Rect::new(ix, iy + 7, 36, 25), 4, clip, 0x63A9F2, 255);
+            r.fill_rect_pub(Rect::new(ix + 2, iy + 10, 32, 2), clip, 0x90C7FF);
+        } else if item.kind == Kind::Executable {
+            r.fill_rounded_pub(Rect::new(ix + 2, iy + 3, 32, 28), 5, clip, 0x22573E, 255);
+            r.fill_rect_pub(Rect::new(ix + 2, iy + 3, 32, 5), clip, 0x52B788);
+            r.draw_text(ix + 9, iy + 12, ">_", 0xE6FBF0, clip);
+        } else if item.kind == Kind::Package {
+            r.fill_rounded_pub(Rect::new(ix + 2, iy + 3, 32, 28), 4, clip, 0x8E5718, 255);
+            r.fill_rect_pub(Rect::new(ix + 2, iy + 13, 32, 5), clip, 0xF29D3D);
+            r.fill_rect_pub(Rect::new(ix + 15, iy + 3, 6, 28), clip, 0xF29D3D);
+        } else if item.kind == Kind::Library {
+            r.fill_rounded_pub(Rect::new(ix + 2, iy + 3, 32, 28), 4, clip, 0x5B3AA6, 255);
+            r.fill_rect_pub(Rect::new(ix + 6, iy + 10, 24, 14), clip, 0xB88AF2);
+        } else {
+            r.fill_rounded_pub(Rect::new(ix + 5, iy + 2, 26, 30), 3, clip, 0xDCE5F2, 255);
+            r.fill_rect_pub(Rect::new(ix + 23, iy + 2, 8, 8), clip, 0x9BB0D0);
+            r.fill_rect_pub(Rect::new(ix + 9, iy + 12, 18, 2), clip, 0x5D6E8A);
+            r.fill_rect_pub(Rect::new(ix + 9, iy + 18, 16, 2), clip, 0x5D6E8A);
+            r.fill_rect_pub(Rect::new(ix + 9, iy + 24, 12, 2), clip, 0x5D6E8A);
+        }
+        let mut label = String::new();
+        let mut count = 0usize;
+        for ch in item.name.chars() {
+            if count == 9 {
+                label.push_str("..");
+                break;
+            }
+            label.push(ch);
+            count += 1;
+        }
+        let tx = item.rect.x + (item.rect.w - label.chars().count() as i32 * 8) / 2;
+        let ty = item.rect.y + 48;
+        r.draw_text(tx + 1, ty + 1, &label, 0x090C12, clip);
+        r.draw_text(tx, ty, &label, 0xF5F7FA, clip);
     }
 }
 
@@ -970,6 +1435,8 @@ pub fn request_stop() -> bool {
 
 /// Frames per second the compositor actually achieved in its last measurement window.
 pub static MEASURED_FPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Measured work time per compositor frame in microseconds.
+pub static MEASURED_FRAME_US: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 static NET_CACHE: spin::Mutex<(u64, bool, bool)> = spin::Mutex::new((0, false, false));
 
@@ -977,8 +1444,13 @@ fn net_state() -> (bool, bool) {
     let t = KERNEL_TICKS.load(Ordering::Relaxed);
     let mut c = NET_CACHE.lock();
     if c.0 == 0 || t > c.0 + 300 {
-        let n = crate::hal::probe_network_hardware();
-        *c = (t.max(1), n.has_ethernet, n.ethernet_up);
+        let (has_eth, up) = if let Some(s) = crate::net::snapshot() {
+            (true, s.link_up)
+        } else {
+            let n = crate::hal::probe_network_hardware();
+            (n.has_ethernet, n.ethernet_up)
+        };
+        *c = (t.max(1), has_eth, up);
     }
     (c.1, c.2)
 }
@@ -1021,6 +1493,13 @@ fn downcast_settings(app: &mut Box<dyn App>) -> Option<&mut Settings> {
         None
     }
 }
+fn downcast_about(app: &mut Box<dyn App>) -> Option<&mut About> {
+    if app.id() == "about" {
+        Some(unsafe { &mut *(app.as_mut() as *mut dyn App as *mut About) })
+    } else {
+        None
+    }
+}
 
 /// Entry point: starts WayLegacy and runs until the user exits to the console.
 pub fn run(rsdp_addr: usize, tsc_mhz: u32, hw_profile: HardwareProfile, session: &mut SessionContext) {
@@ -1051,8 +1530,22 @@ pub fn run(rsdp_addr: usize, tsc_mhz: u32, hw_profile: HardwareProfile, session:
     arch::set_raw_key_mode(true);
     crate::audio::init();
     let _ = crate::hal::cpu_info();
+    if session.uid >= 1000 && !session.username.is_empty() {
+        crate::vfs::ensure_user_home_dirs(&session.username);
+    } else {
+        let hdir = crate::vfs::active_home_for_session(session);
+        if let Some(u) = hdir.strip_prefix("/home/") {
+            crate::vfs::ensure_user_home_dirs(u);
+        }
+    }
+    let home_dir = crate::vfs::active_home_for_session(session);
+    let desktop_dir = format!("{}/Desktop", home_dir);
+    let init_rtc = crate::acpi::read_cmos_rtc();
+    let init_tick = KERNEL_TICKS.load(Ordering::Relaxed);
+    let init_tz = crate::installer::active_tz_hours();
+    let init_epoch = crate::vfs::mod_epoch();
 
-    let mut sh = Shell {
+    let mut sh = Box::new(Shell {
         r,
         scene: Scene::new(w, h),
         servers: BTreeMap::new(),
@@ -1078,14 +1571,28 @@ pub fn run(rsdp_addr: usize, tsc_mhz: u32, hw_profile: HardwareProfile, session:
         last_raw: (0, 0),
         fps: FpsMeter::new(),
         native: (nw, nh),
-    };
+        hw_profile,
+        home_dir,
+        desktop_dir,
+        desktop_items: Vec::new(),
+        desktop_epoch: 0,
+        selected_desktop: None,
+        hovered_desktop: None,
+        last_desktop_click: (usize::MAX, 0),
+        desktop_menu: None,
+        cached_tz: init_tz,
+        cached_tz_epoch: init_epoch,
+        cached_rtc: init_rtc,
+        last_rtc_poll_tick: init_tick,
+    });
     let v = settings::cfg_u32("audio_volume", 80) as u8;
     arch::set_audio_volume(v);
+    sh.sync_desktop_items();
 
     sh.spawn("terminal", None);
 
-    let mut last_second = 0u8;
     let mut frame_deadline = 0u64;
+    let mut frame_start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     DE_RUNNING.store(true, Ordering::SeqCst);
     while !sh.quit {
         if STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -1105,12 +1612,27 @@ pub fn run(rsdp_addr: usize, tsc_mhz: u32, hw_profile: HardwareProfile, session:
         let fx = sh.pump_protocol();
         sh.apply_effects(fx);
 
-        // Clock: repaint only the tray when the minute changes.
-        let dt = crate::acpi::read_cmos_rtc();
-        if dt.second != last_second {
-            last_second = dt.second;
-            if dt.minute != sh.last_clock {
-                sh.last_clock = dt.minute;
+        // Keep desktop icons & timezone cache synced only when VFS changes.
+        let vfs_ep = crate::vfs::mod_epoch();
+        if vfs_ep != sh.desktop_epoch {
+            sh.sync_desktop_items();
+        }
+        if vfs_ep != sh.cached_tz_epoch {
+            sh.cached_tz_epoch = vfs_ep;
+            let new_tz = crate::installer::active_tz_hours();
+            if new_tz.0 != sh.cached_tz.0 {
+                sh.cached_tz = new_tz;
+                sh.last_clock = 255;
+            }
+        }
+        // Clock: poll CMOS RTC at ~2 Hz and repaint only the tray when the minute changes.
+        let cur_tick = KERNEL_TICKS.load(Ordering::Relaxed);
+        if cur_tick >= sh.last_rtc_poll_tick.saturating_add(50) || sh.last_clock == 255 {
+            sh.last_rtc_poll_tick = cur_tick;
+            sh.cached_rtc = crate::acpi::read_cmos_rtc();
+            let loc = crate::acpi::apply_tz_offset(sh.cached_rtc, sh.cached_tz.0);
+            if loc.minute != sh.last_clock {
+                sh.last_clock = loc.minute;
                 let (sw, shh) = (sh.r.w, sh.r.h);
                 sh.scene.add_damage(Rect::new(sw - 320, shh - DOCK_H, 320, DOCK_H));
             }
@@ -1131,14 +1653,16 @@ pub fn run(rsdp_addr: usize, tsc_mhz: u32, hw_profile: HardwareProfile, session:
                 }
             }
         }
-        // Frame pacing against the TSC; hlt while waiting so an idle desktop stays cheap.
+        // Frame pacing against the TSC; only hlt when remaining budget exceeds one 10ms PIT tick (+2ms margin),
+        // otherwise a 10ms hlt() caps 120/144/165/240 Hz displays to ~100 Hz.
         let tsc_hz = tsc_mhz as u64 * 1_000_000;
         let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let work_us = now.saturating_sub(frame_start_tsc) / (tsc_mhz.max(1) as u64);
+        MEASURED_FRAME_US.store(work_us.min(999_999) as u32, Ordering::Relaxed);
         let fps_before = sh.fps.fps();
         let fps_now = sh.fps.tick(now, tsc_hz);
         MEASURED_FPS.store(fps_now, Ordering::Relaxed);
         if sh.display.show_fps && fps_now != fps_before {
-            // One line per measurement window, so the number can be checked without a screenshot.
             crate::serial::_print(format_args!("[waylegacy] {} fps (cap {})\n", fps_now, legacy_lib_display::refresh_label(sh.display.refresh_hz)));
         }
         let budget = legacy_lib_display::frame_budget_ticks(sh.display.refresh_hz, tsc_mhz);
@@ -1147,36 +1671,35 @@ pub fn run(rsdp_addr: usize, tsc_mhz: u32, hw_profile: HardwareProfile, session:
         }
         frame_deadline += budget;
         if frame_deadline < now {
-            frame_deadline = now; // running late: do not burst to catch up
+            frame_deadline = now;
         }
-        // Wait for the deadline. `hlt` sleeps until the next interrupt, but the system timer only
-        // fires every 10 ms, so the last stretch is a short TSC spin: that is what lets caps above
-        // 100 Hz be met. The wait is also bounded by the frame length (plus a PIT tick of slack), so a
-        // wrong TSC calibration (common in virtual machines) can never stall the desktop.
         let unlimited = sh.display.refresh_hz == legacy_lib_display::REFRESH_UNLIMITED;
-        let frame_ms = if unlimited { 0 } else { (1000 / sh.display.refresh_hz) as u64 };
+        let frame_ms = if unlimited { 0 } else { (1000 / sh.display.refresh_hz.max(1)) as u64 };
         let max_ticks = frame_ms / 10 + 2;
         let wait_start = KERNEL_TICKS.load(Ordering::Relaxed);
-        let spin_window = tsc_mhz as u64 * 2_000; // final 2 ms are spun, not slept
+        let hlt_threshold = tsc_mhz as u64 * 12_000; // PIT ticks at 10 ms; only hlt when > 12 ms remains
         loop {
             if unlimited {
-                break; // no limit: present the next frame immediately
+                break;
             }
             let t = unsafe { core::arch::x86_64::_rdtsc() };
             if t >= frame_deadline || KERNEL_TICKS.load(Ordering::Relaxed) >= wait_start + max_ticks {
                 break;
             }
-            if frame_deadline - t > spin_window {
+            if frame_deadline - t > hlt_threshold {
                 x86_64::instructions::hlt();
             } else {
                 core::hint::spin_loop();
             }
         }
-        if unsafe { core::arch::x86_64::_rdtsc() } + budget * 4 < frame_deadline {
-            frame_deadline = 0; // deadline is implausibly far ahead: resynchronise next frame
+        frame_start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        if frame_start_tsc + budget * 4 < frame_deadline {
+            frame_deadline = 0;
         }
     }
 
+    // Flush any modified files to persistent disk before stopping or resetting.
+    let _ = crate::persist::sync_vfs();
     // Leave the hardware quiet whatever happens next: stop audio streams before any reset or power-off.
     crate::audio::stop_tone();
     crate::audio::stop_capture();

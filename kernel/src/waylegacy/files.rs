@@ -29,10 +29,37 @@ enum View {
 
 enum Prompt {
     None,
+    NewFile(String),
     NewFolder(String),
     Rename(String, String),
     ConfirmDelete,
 }
+
+#[derive(Clone, Copy)]
+struct FileMenu {
+    x: i32,
+    y: i32,
+    on_item: bool,
+}
+
+const FILE_ITEM_MENU: &[&str] = &[
+    "Open / Edit",
+    "New File",
+    "New Folder",
+    "Rename (F2)",
+    "Copy (Ctrl+C)",
+    "Cut (Ctrl+X)",
+    "Delete (Del)",
+    "Properties",
+];
+
+const FILE_BG_MENU: &[&str] = &[
+    "New File",
+    "New Folder",
+    "Paste (Ctrl+V)",
+    "Refresh (F5)",
+    "Toggle Hidden",
+];
 
 pub struct Files {
     cwd: String,
@@ -49,25 +76,80 @@ pub struct Files {
     filter_focus: bool,
     show_hidden: bool,
     prompt: Prompt,
+    menu: Option<FileMenu>,
     status: String,
     mouse: (i32, i32),
     last_click: (usize, u64),
     ticks: u64,
     ctrl: bool,
     shift: bool,
-    nvme: Option<(String, u64)>,
+    home_dir: String,
+    devices: Vec<(String, String)>,
     props: Option<Vec<String>>,
     pub open_in_editor: Option<String>,
     pub run_ex: Option<String>,
     dirty: bool,
+    vfs_used_bytes: usize,
+    last_vfs_epoch: u64,
+    entry_modes: Vec<u16>,
+    last_hover_key: (u8, usize),
 }
 
-const PLACES: [(&str, &str); 6] = [("Root", "/"), ("Home", "/home"), ("Programs", "/bin"), ("System", "/etc"), ("Libraries", "/lib"), ("Packages", "/pkg")];
+const PLACES_H: i32 = 24;
+
+fn default_home_dir() -> String {
+    let sess = legacy_lib_auth::SessionContext::bootstrap_shell();
+    crate::vfs::active_home_for_session(&sess)
+}
+
+fn infer_home_from_start(start_dir: Option<&str>) -> String {
+    if let Some(p) = start_dir {
+        if let Some(rest) = p.strip_prefix("/home/") {
+            let user = rest.split('/').next().unwrap_or("");
+            if !user.is_empty() {
+                return format!("/home/{}", user);
+            }
+        }
+    }
+    default_home_dir()
+}
+
+fn probe_storage_devices() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    out.push((String::from("Root LegacyFS"), String::from(crate::persist::mounted_root_device())));
+    if let Some(i) = crate::nvme::info() {
+        out.push((i.model, fm::human_size(i.bytes)));
+    }
+    let devs = unsafe { crate::hal::scan_pci() };
+    for d in &devs {
+        if legacy_drv_ahci::drv_ahci_match(d.class_code, d.subclass, d.prog_if) && d.bar5_phys != 0 {
+            unsafe { crate::hal::pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
+            if let Some(mmio) = unsafe { crate::mem::map_mmio_pages(d.bar5_phys, 2) } {
+                let info = unsafe { legacy_drv_ahci::probe_ahci_abar(mmio) };
+                for p in unsafe { legacy_drv_ahci::probe_ahci_ports(mmio, info.ports_implemented_mask) } {
+                    let label = match p.kind {
+                        legacy_drv_ahci::AhciDeviceKind::SataDisk => format!("SATA Disk p{}", p.port),
+                        legacy_drv_ahci::AhciDeviceKind::SatapiOptical => format!("SATAPI Optical p{}", p.port),
+                        _ => continue,
+                    };
+                    out.push((label, format!("{}.{} Gbps", p.speed_gbps_x10 / 10, p.speed_gbps_x10 % 10)));
+                }
+            }
+        }
+    }
+    out
+}
 
 impl Files {
     pub fn new() -> Self {
+        Self::new_at(None)
+    }
+
+    pub fn new_at(start_dir: Option<&str>) -> Self {
+        let home_dir = infer_home_from_start(start_dir);
+        let start = start_dir.map(fm::normalize).unwrap_or_else(|| home_dir.clone());
         let mut f = Self {
-            cwd: String::from("/"),
+            cwd: start,
             entries: Vec::new(),
             selected: Vec::new(),
             selected_paths_cache: Vec::new(),
@@ -81,24 +163,89 @@ impl Files {
             filter_focus: false,
             show_hidden: false,
             prompt: Prompt::None,
+            menu: None,
             status: String::new(),
             mouse: (0, 0),
             last_click: (usize::MAX, 0),
             ticks: 0,
             ctrl: false,
             shift: false,
-            nvme: crate::nvme::info().map(|i| (i.model, i.bytes)),
+            home_dir,
+            devices: probe_storage_devices(),
             props: None,
             open_in_editor: None,
             run_ex: None,
             dirty: true,
+            vfs_used_bytes: 0,
+            last_vfs_epoch: 0,
+            entry_modes: Vec::new(),
+            last_hover_key: (0, 0),
         };
         f.refresh();
         f
     }
 
+    fn places(&self) -> Vec<(&'static str, String)> {
+        alloc::vec![
+            ("Home", self.home_dir.clone()),
+            ("Desktop", format!("{}/Desktop", self.home_dir)),
+            ("Documents", format!("{}/Documents", self.home_dir)),
+            ("Downloads", format!("{}/Downloads", self.home_dir)),
+            ("Music", format!("{}/Music", self.home_dir)),
+            ("Pictures", format!("{}/Pictures", self.home_dir)),
+            ("Videos", format!("{}/Videos", self.home_dir)),
+            ("Root", String::from("/")),
+            ("Programs", String::from("/bin")),
+            ("System", String::from("/etc")),
+            ("Packages", String::from("/pkg")),
+        ]
+    }
+
+    fn hover_key(&self, mx: i32, my: i32, w: i32, h: i32) -> (u8, usize) {
+        if my < TOOLBAR_H {
+            for n in 0..8i32 {
+                if in_rect((mx, my), 8 + n * 34, 6, 30, 28) {
+                    return (1, n as usize);
+                }
+            }
+            return (0, 0);
+        }
+        if my < TOOLBAR_H + CRUMB_H {
+            let mut x = 10;
+            let crumbs = fm::breadcrumbs(&self.cwd);
+            for (i, (label, _)) in crumbs.iter().enumerate() {
+                let wpx = label.chars().count() as i32 * 8 + 16;
+                if in_rect((mx, my), x, TOOLBAR_H + 3, wpx, CRUMB_H - 6) {
+                    return (2, i);
+                }
+                x += wpx + 8;
+            }
+            return (0, 0);
+        }
+        if mx < SIDEBAR_W {
+            let mut y = TOOLBAR_H + CRUMB_H + 26;
+            let n_places = self.places().len();
+            for i in 0..n_places {
+                if in_rect((mx, my), 6, y, SIDEBAR_W - 12, PLACES_H - 2) {
+                    return (3, i);
+                }
+                y += PLACES_H;
+            }
+            return (0, 0);
+        }
+        if let Some(i) = self.entry_at(mx, my, w, h) {
+            return (4, i);
+        }
+        (0, 0)
+    }
+
     fn refresh(&mut self) {
-        let index: Vec<(String, usize, bool)> = crate::vfs::VFS.lock().list_entries();
+        let (index, used) = {
+            let v = crate::vfs::VFS.lock();
+            (v.list_entries(), v.total_bytes())
+        };
+        self.vfs_used_bytes = used;
+        self.last_vfs_epoch = crate::vfs::mod_epoch();
         let mut list = fm::list_dir(&index, &self.cwd);
         if !self.show_hidden {
             list.retain(|e| !e.name.starts_with('.'));
@@ -108,6 +255,10 @@ impl Files {
             list.retain(|e| fm::matches_filter(&e.name, &f));
         }
         fm::sort_entries(&mut list, self.sort);
+        self.entry_modes = list
+            .iter()
+            .map(|e| crate::vfs::FileMeta::default_for(&e.path, e.is_dir).mode)
+            .collect();
         self.entries = list;
         // Selection is stored as indices for drawing, but its identity is the path: after the list
         // is rebuilt (new folder, sort change) re-find the same entries instead of keeping stale numbers.
@@ -158,6 +309,27 @@ impl Files {
         v.exists(path) || v.list().iter().any(|(p, _)| p.starts_with(&format!("{}/", path)))
     }
 
+    fn make_file(&mut self, name: &str) {
+        if let Err(e) = fm::validate_name(name) {
+            self.status = e.to_string();
+            return;
+        }
+        let path = fm::join(&self.cwd, name);
+        if Self::exists(&path) {
+            self.status = format!("\"{}\" already exists.", name);
+            return;
+        }
+        let seed: Vec<u8> = if name.ends_with(".c") || name.ends_with(".cpp") || name.ends_with(".rs") || name.ends_with(".py") || name.ends_with(".asm") || name.ends_with(".leg") {
+            legacy_lib_cc::Language::from_path(name).template().as_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        crate::vfs::VFS.lock().write(&path, seed);
+        let _ = crate::persist::sync_vfs();
+        self.status = format!("Created file \"{}\".", name);
+        self.refresh();
+    }
+
     fn make_folder(&mut self, name: &str) {
         if let Err(e) = fm::validate_name(name) {
             self.status = e.to_string();
@@ -169,6 +341,7 @@ impl Files {
             return;
         }
         crate::vfs::VFS.lock().mkdir(&path);
+        let _ = crate::persist::sync_vfs();
         self.status = format!("Created folder \"{}\".", name);
         self.refresh();
     }
@@ -191,6 +364,9 @@ impl Files {
             return;
         }
         let ok = crate::vfs::VFS.lock().rename(old, &dst);
+        if ok {
+            let _ = crate::persist::sync_vfs();
+        }
         self.status = if ok { format!("Renamed to \"{}\".", new_name) } else { String::from("Could not rename (is it a folder with files?).") };
         self.refresh();
     }
@@ -212,6 +388,9 @@ impl Files {
             if v.remove(p) || !Self::path_has_children(&v, p) {
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            let _ = crate::persist::sync_vfs();
         }
         self.set_selection(Vec::new());
         self.status = format!("Deleted {} item{}.", removed, if removed == 1 { "" } else { "s" });
@@ -252,6 +431,9 @@ impl Files {
                 }
             }
             done += 1;
+        }
+        if done > 0 {
+            let _ = crate::persist::sync_vfs();
         }
         if self.clip.mode == Some(ClipMode::Cut) {
             self.clip = Clipboard::default();
@@ -344,6 +526,76 @@ impl Files {
         self.props = None;
     }
 
+    fn menu_rect(&self, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+        let m = self.menu?;
+        let count = if m.on_item { FILE_ITEM_MENU.len() } else { FILE_BG_MENU.len() };
+        let mw = 172;
+        let mh = count as i32 * 24 + 8;
+        let mx = m.x.clamp(4, (w - mw - 4).max(4));
+        let my = m.y.clamp(TOOLBAR_H + 2, (h - STATUS_H - mh - 4).max(TOOLBAR_H + 2));
+        Some((mx, my, mw, mh))
+    }
+
+    fn trigger_menu_row(&mut self, on_item: bool, row: usize) {
+        if on_item {
+            match row {
+                0 => {
+                    if let Some(&i) = self.selected.first() {
+                        self.open_entry(i);
+                    }
+                }
+                1 => self.prompt = Prompt::NewFile(String::new()),
+                2 => self.prompt = Prompt::NewFolder(String::new()),
+                3 => {
+                    if let Some(&i) = self.selected.first() {
+                        if let Some(e) = self.entries.get(i) {
+                            if fm::is_protected(&e.path) {
+                                self.status = format!("\"{}\" is a system folder and cannot be renamed.", e.name);
+                            } else {
+                                self.prompt = Prompt::Rename(e.path.clone(), e.name.clone());
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    if !self.selected.is_empty() {
+                        self.clip.set(ClipMode::Copy, self.selected_paths());
+                        self.status = format!("Copied {} item(s).", self.selected.len());
+                    }
+                }
+                5 => {
+                    if !self.selected.is_empty() {
+                        if self.selected_paths().iter().any(|p| fm::is_protected(p)) {
+                            self.status = String::from("System folders cannot be moved.");
+                        } else {
+                            self.clip.set(ClipMode::Cut, self.selected_paths());
+                            self.status = format!("Cut {} item(s).", self.selected.len());
+                        }
+                    }
+                }
+                6 => {
+                    if !self.selected.is_empty() {
+                        self.prompt = Prompt::ConfirmDelete;
+                    }
+                }
+                7 => self.show_properties(),
+                _ => {}
+            }
+        } else {
+            match row {
+                0 => self.prompt = Prompt::NewFile(String::new()),
+                1 => self.prompt = Prompt::NewFolder(String::new()),
+                2 => self.paste(),
+                3 => self.refresh(),
+                4 => {
+                    self.show_hidden = !self.show_hidden;
+                    self.refresh();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn handle_click(&mut self, w: i32, h: i32) -> bool {
         let (mx, my) = self.mouse;
         // Prompts own the mouse.
@@ -358,6 +610,15 @@ impl Files {
                 }
             }
             return true;
+        }
+        if let Some((rx, ry, rw, rh)) = self.menu_rect(w, h) {
+            let on_item = self.menu.map(|m| m.on_item).unwrap_or(false);
+            self.menu = None;
+            if in_rect((mx, my), rx, ry, rw, rh) {
+                let row = ((my - ry - 4) / 24) as usize;
+                self.trigger_menu_row(on_item, row);
+                return true;
+            }
         }
         self.filter_focus = false;
         // Toolbar buttons
@@ -377,11 +638,13 @@ impl Files {
             } else if btn(3) {
                 self.refresh();
             } else if btn(4) {
-                self.prompt = Prompt::NewFolder(String::new());
+                self.prompt = Prompt::NewFile(String::new());
             } else if btn(5) {
+                self.prompt = Prompt::NewFolder(String::new());
+            } else if btn(6) {
                 self.view = if self.view == View::Details { View::Icons } else { View::Details };
                 self.scroll = 0;
-            } else if btn(6) {
+            } else if btn(7) {
                 self.show_hidden = !self.show_hidden;
                 self.refresh();
             } else if in_rect((mx, my), w - 190, 8, 180, 24) {
@@ -404,13 +667,13 @@ impl Files {
         }
         // Places sidebar
         if mx < SIDEBAR_W {
-            let mut y = TOOLBAR_H + CRUMB_H + 28;
-            for (_, path) in PLACES.iter() {
-                if in_rect((mx, my), 6, y, SIDEBAR_W - 12, 26) {
-                    self.go(path, true);
+            let mut y = TOOLBAR_H + CRUMB_H + 26;
+            for (_, path) in self.places() {
+                if in_rect((mx, my), 6, y, SIDEBAR_W - 12, PLACES_H - 2) {
+                    self.go(&path, true);
                     return true;
                 }
-                y += 28;
+                y += PLACES_H;
             }
             return true;
         }
@@ -458,13 +721,28 @@ impl App for Files {
 
     fn tick(&mut self, t: u64) -> bool {
         self.ticks = t;
+        if crate::vfs::mod_epoch() != self.last_vfs_epoch && matches!(self.prompt, Prompt::None) {
+            self.refresh();
+        }
         core::mem::take(&mut self.dirty)
     }
 
     fn event(&mut self, ev: InputEvent, w: i32, h: i32) -> bool {
         match ev {
-            InputEvent::PointerMotion { x, y } | InputEvent::PointerEnter { x, y } => {
+            InputEvent::PointerMotion { x, y } => {
                 self.mouse = (x, y);
+                let hk = self.hover_key(x, y, w, h);
+                if hk != self.last_hover_key || !matches!(self.prompt, Prompt::None) || self.menu.is_some() {
+                    self.last_hover_key = hk;
+                    self.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            InputEvent::PointerEnter { x, y } => {
+                self.mouse = (x, y);
+                self.last_hover_key = self.hover_key(x, y, w, h);
                 self.dirty = true;
                 true
             }
@@ -474,15 +752,21 @@ impl App for Files {
                 r
             }
             InputEvent::PointerButton { button: 0x111, pressed: true } => {
-                // Right click selects the item under the pointer, then shows its properties.
                 if let Some(i) = self.entry_at(self.mouse.0, self.mouse.1, w, h) {
                     if !self.selected.contains(&i) {
                         self.set_selection(alloc::vec![i]);
                     }
-                    self.show_properties();
+                    self.menu = Some(FileMenu { x: self.mouse.0, y: self.mouse.1, on_item: true });
                 } else {
                     self.props = None;
+                    self.menu = Some(FileMenu { x: self.mouse.0, y: self.mouse.1, on_item: false });
                 }
+                self.dirty = true;
+                true
+            }
+            InputEvent::PointerAxis { axis: 0, delta } => {
+                let step = if self.view == View::Icons { ICON_CELL.1 / 2 } else { ROW_H * 2 };
+                self.scroll = (self.scroll + delta * step).max(0);
                 self.dirty = true;
                 true
             }
@@ -500,12 +784,13 @@ impl App for Files {
                 // Text prompts
                 let mut finished: Option<Prompt> = None;
                 match &mut self.prompt {
-                    Prompt::NewFolder(s) | Prompt::Rename(_, s) => {
+                    Prompt::NewFile(s) | Prompt::NewFolder(s) | Prompt::Rename(_, s) => {
                         match code {
                             0x01 => finished = Some(Prompt::None),
                             0x1C => {
                                 let name = s.clone();
                                 match core::mem::replace(&mut self.prompt, Prompt::None) {
+                                    Prompt::NewFile(_) => self.make_file(&name),
                                     Prompt::NewFolder(_) => self.make_folder(&name),
                                     Prompt::Rename(old, _) => self.rename_to(&old, &name),
                                     _ => {}
@@ -605,7 +890,8 @@ impl App for Files {
                     }
                     (0x2F, true) => self.paste(),
                     (0x1E, true) => self.set_selection((0..n).collect()),
-                    (0x31, true) => self.prompt = Prompt::NewFolder(String::new()),
+                    (0x31, true) if self.shift => self.prompt = Prompt::NewFolder(String::new()),
+                    (0x31, true) => self.prompt = Prompt::NewFile(String::new()),
                     (0x21, true) => self.filter_focus = true,
                     (0x3F, _) => self.refresh(),
                     _ => {}
@@ -622,13 +908,23 @@ impl App for Files {
 
         // ---- toolbar
         cv.fill_rect(0, 0, w, TOOLBAR_H, PANEL);
-        let icons: [(&str, bool); 7] = [("<", self.history.can_back()), (">", self.history.can_forward()), ("^", self.cwd != "/"), ("R", true), ("+", true), (if self.view == View::Details { "=" } else { "#" }, true), (".", true)];
+        let icons: [(&str, bool); 8] = [
+            ("<", self.history.can_back()),
+            (">", self.history.can_forward()),
+            ("^", self.cwd != "/"),
+            ("R", true),
+            ("+F", true),
+            ("+D", true),
+            (if self.view == View::Details { "=" } else { "#" }, true),
+            (".", true),
+        ];
         for (n, (g, enabled)) in icons.iter().enumerate() {
             let x = 8 + n as i32 * 34;
             let hover = in_rect(self.mouse, x, 6, 30, 28) && *enabled;
-            let active = (n == 6 && self.show_hidden) || false;
+            let active = n == 7 && self.show_hidden;
             cv.fill_rounded(x, 6, 30, 28, 5, if active { 0x2B3A57 } else if hover { PANEL_HI } else { PANEL });
-            cv.text(x + 11, 12, g, if *enabled { TEXT } else { 0x55555B });
+            let tx = x + (30 - g.len() as i32 * 8) / 2;
+            cv.text(tx, 12, g, if *enabled { TEXT } else { 0x55555B });
         }
         // filter box
         let fx = w - 190;
@@ -668,31 +964,33 @@ impl App for Files {
         // ---- places sidebar
         let (cx, cy, cw, ch) = self.content_rect(w, h);
         cv.fill_rect(0, TOOLBAR_H + CRUMB_H, SIDEBAR_W, h - TOOLBAR_H - CRUMB_H - STATUS_H, PANEL);
-        cv.text(12, TOOLBAR_H + CRUMB_H + 8, "Places", DIM);
-        let mut y = TOOLBAR_H + CRUMB_H + 28;
-        for (name, path) in PLACES.iter() {
-            let here = self.cwd == *path;
-            let hover = in_rect(self.mouse, 6, y, SIDEBAR_W - 12, 26);
+        cv.text(12, TOOLBAR_H + CRUMB_H + 6, "Places", DIM);
+        let mut y = TOOLBAR_H + CRUMB_H + 26;
+        for (name, path) in self.places() {
+            let here = self.cwd == path;
+            let hover = in_rect(self.mouse, 6, y, SIDEBAR_W - 12, PLACES_H - 2);
             if here {
-                cv.fill_rounded(6, y, SIDEBAR_W - 12, 26, 5, 0x2B3A57);
+                cv.fill_rounded(6, y, SIDEBAR_W - 12, PLACES_H - 2, 5, 0x2B3A57);
             } else if hover {
-                cv.fill_rounded(6, y, SIDEBAR_W - 12, 26, 5, PANEL_HI);
+                cv.fill_rounded(6, y, SIDEBAR_W - 12, PLACES_H - 2, 5, PANEL_HI);
             }
-            cv.fill_rounded(14, y + 8, 12, 10, 2, 0xE8A8D4);
-            cv.text(34, y + 5, name, if here { TEXT } else { 0xBFBFC6 });
-            y += 28;
+            cv.fill_rounded(14, y + 6, 12, 10, 2, 0xE8A8D4);
+            cv.text(32, y + 3, name, if here { TEXT } else { 0xBFBFC6 });
+            y += PLACES_H;
         }
-        y += 10;
-        cv.text(12, y, "Devices", DIM);
-        y += 20;
-        match &self.nvme {
-            Some((model, bytes)) => {
-                cv.fill_rounded(14, y + 3, 14, 10, 2, 0x5DD28A);
-                cv.text_clip(34, y, "M.2 NVMe", TEXT, 14);
-                cv.text_clip(34, y + 16, model, DIM, 14);
-                cv.text(34, y + 32, &fm::human_size(*bytes), DIM);
+        y += 8;
+        if y + 20 < h - STATUS_H {
+            cv.text(12, y, "Devices", DIM);
+            y += 18;
+            for (name, detail) in &self.devices {
+                if y + 28 >= h - STATUS_H {
+                    break;
+                }
+                cv.fill_rounded(14, y + 4, 12, 9, 2, 0x5DD28A);
+                cv.text_clip(32, y, name, TEXT, 14);
+                cv.text_clip(32, y + 14, detail, DIM, 14);
+                y += 30;
             }
-            None => cv.text_clip(14, y, "No drives found", 0x66666C, 16),
         }
         cv.fill_rect(SIDEBAR_W - 1, TOOLBAR_H + CRUMB_H, 1, h - TOOLBAR_H - CRUMB_H - STATUS_H, BORDER);
 
@@ -737,7 +1035,7 @@ impl App for Files {
                         cv.text(size_x + 10, ry + 4, &fm::human_size(e.size), DIM);
                     }
                     cv.text(kind_x + 10, ry + 4, e.kind.label(), DIM);
-                    let mode = crate::vfs::FileMeta::default_for(&e.path, e.is_dir).mode;
+                    let mode = self.entry_modes.get(i as usize).copied().unwrap_or(0o644);
                     cv.text(perm_x + 10, ry + 4, &fm::mode_string(mode, e.is_dir), 0x77777D);
                 }
                 if content_h > view_h {
@@ -802,9 +1100,23 @@ impl App for Files {
         if !self.status.is_empty() {
             cv.text_clip(w / 2 - 40, sy + 5, &self.status, 0x7DC4A0, ((w / 2) / 8) as usize);
         }
-        let used = crate::vfs::VFS.lock().total_bytes();
-        let mem = format!("Used {}", fm::human_size(used as u64));
+        let mem = format!("Used {}", fm::human_size(self.vfs_used_bytes as u64));
         cv.text(w - mem.len() as i32 * 8 - 10, sy + 5, &mem, DIM);
+
+        // ---- right-click context menu
+        if let Some((rx, ry, rw, rh)) = self.menu_rect(w, h) {
+            let on_item = self.menu.map(|m| m.on_item).unwrap_or(false);
+            let items = if on_item { FILE_ITEM_MENU } else { FILE_BG_MENU };
+            cv.fill_rounded(rx - 1, ry - 1, rw + 2, rh + 2, 6, BORDER);
+            cv.fill_rounded(rx, ry, rw, rh, 6, PANEL);
+            for (idx, lbl) in items.iter().enumerate() {
+                let iy = ry + 4 + idx as i32 * 24;
+                if in_rect(self.mouse, rx, iy, rw, 24) {
+                    cv.fill_rect(rx + 2, iy, rw - 4, 24, 0x2B3A57);
+                }
+                cv.text(rx + 10, iy + 4, lbl, TEXT);
+            }
+        }
 
         // ---- prompts (modal)
         if !matches!(self.prompt, Prompt::None) {
@@ -813,9 +1125,13 @@ impl App for Files {
             cv.fill_rounded(px - 1, py - 1, pw + 2, ph + 2, 10, BORDER);
             cv.fill_rounded(px, py, pw, ph, 10, PANEL);
             match &self.prompt {
-                Prompt::NewFolder(s) | Prompt::Rename(_, s) => {
-                    let title = if matches!(self.prompt, Prompt::NewFolder(_)) { "New folder" } else { "Rename" };
-                    cv.text(px + 16, py + 14, title, TEXT);
+                Prompt::NewFile(s) | Prompt::NewFolder(s) | Prompt::Rename(_, s) => {
+                    let title = match &self.prompt {
+                        Prompt::NewFile(_) => "New file (e.g. main.c, app.py, hello.rs)",
+                        Prompt::NewFolder(_) => "New folder",
+                        _ => "Rename",
+                    };
+                    cv.text_clip(px + 16, py + 14, title, TEXT, ((pw - 32) / 8) as usize);
                     cv.fill_rounded(px + 15, py + 44, pw - 30, 30, 5, ACCENT);
                     cv.fill_rounded(px + 16, py + 45, pw - 32, 28, 5, 0x18181A);
                     cv.text_clip(px + 24, py + 52, s, TEXT, ((pw - 48) / 8) as usize);

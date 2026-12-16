@@ -1,17 +1,30 @@
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use legacy_abi::{
     build_legacy_image, build_rpkg, parse_legacy_image, parse_rpkg, BinaryCapabilities, BinaryKind,
     RpkgFileInput, RpkgFlags,
 };
+use legacy_lib_auth::{parse_passwd, serialize_passwd, upsert_shadow_entry, SessionContext, UserRecord, UserRole};
 use legacy_lib_legacyfs::{
     InodeKind, LegacyFsStats, LegacyFsVolume, LegacyFsckReport, LegacyStat, RamBlockDevice,
-    DEFAULT_MAX_INODES, DEFAULT_TOTAL_BLOCKS,
 };
 use spin::Mutex;
 
 use crate::arch::KERNEL_TICKS;
+
+pub const VFS_RAM_BLOCKS: u32 = 8192;
+pub const VFS_RAM_INODES: u32 = 2048;
+static MOD_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub fn mod_epoch() -> u64 {
+    MOD_EPOCH.load(Ordering::Relaxed)
+}
+
+fn bump_epoch() {
+    MOD_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
 
 const DEFAULT_DOWNLOAD_REPO_XML: &[u8] = include_bytes!("../../../etc/download-repo.xml");
 const DEFAULT_RC_CONF: &[u8] = include_bytes!("../../../etc/rc.conf");
@@ -86,8 +99,8 @@ impl KernelVfs {
 
     fn vol_mut(&mut self) -> &mut LegacyFsVolume<RamBlockDevice> {
         if self.volume.is_none() {
-            let dev = RamBlockDevice::new(DEFAULT_TOTAL_BLOCKS);
-            let vol = LegacyFsVolume::mkfs(dev, "LegacyOS-Root", DEFAULT_MAX_INODES)
+            let dev = RamBlockDevice::new(VFS_RAM_BLOCKS);
+            let vol = LegacyFsVolume::mkfs(dev, "LegacyOS-Root", VFS_RAM_INODES)
                 .expect("failed to format LegacyFS root block volume");
             self.volume = Some(vol);
         }
@@ -97,20 +110,30 @@ impl KernelVfs {
     pub fn write(&mut self, path: &str, bytes: Vec<u8>) {
         let tick = Self::current_tick();
         let _ = self.vol_mut().write_file(path, &bytes, tick);
+        bump_epoch();
     }
 
     pub fn mkdir(&mut self, path: &str) {
         let tick = Self::current_tick();
         let _ = self.vol_mut().mkdir(path, tick);
+        bump_epoch();
     }
 
     pub fn rename(&mut self, src: &str, dst: &str) -> bool {
         let tick = Self::current_tick();
-        self.vol_mut().rename(src, dst, tick).is_ok()
+        let ok = self.vol_mut().rename(src, dst, tick).is_ok();
+        if ok {
+            bump_epoch();
+        }
+        ok
     }
 
     pub fn remove(&mut self, path: &str) -> bool {
-        self.vol_mut().remove(path).is_ok()
+        let ok = self.vol_mut().remove(path).is_ok();
+        if ok {
+            bump_epoch();
+        }
+        ok
     }
 
     pub fn exists(&self, path: &str) -> bool {
@@ -180,13 +203,14 @@ impl KernelVfs {
     }
 
     pub fn reformat_legacyfs(&mut self, label: &str) -> Result<LegacyFsStats, &'static str> {
-        let dev = RamBlockDevice::new(DEFAULT_TOTAL_BLOCKS);
-        let vol = LegacyFsVolume::mkfs(dev, label, DEFAULT_MAX_INODES)
+        let dev = RamBlockDevice::new(VFS_RAM_BLOCKS);
+        let vol = LegacyFsVolume::mkfs(dev, label, VFS_RAM_INODES)
             .map_err(|e| e.as_str())?;
         let stats = vol.stats();
         self.volume = Some(vol);
         self.packages.clear();
         self.loaded_kls.clear();
+        bump_epoch();
         Ok(stats)
     }
 
@@ -250,7 +274,52 @@ impl KernelVfs {
                 total_bytes: rpkg_bytes.len(),
             });
         }
+        bump_epoch();
         Ok(count)
+    }
+
+    pub fn ensure_user_home_dirs_locked(&mut self, username: &str) {
+        let clean = username.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let home = format!("/home/{}", clean);
+        let dirs = [
+            home.clone(),
+            format!("{}/Desktop", home),
+            format!("{}/Documents", home),
+            format!("{}/Downloads", home),
+            format!("{}/Music", home),
+            format!("{}/Pictures", home),
+            format!("{}/Public", home),
+            format!("{}/Templates", home),
+            format!("{}/Videos", home),
+            format!("{}/.local", home),
+            format!("{}/.local/share", home),
+            format!("{}/.config", home),
+            format!("{}/.cache", home),
+        ];
+        for dir in dirs {
+            if !self.exists(&dir) {
+                self.mkdir(&dir);
+            }
+        }
+        let prof_path = format!("{}/.profile", home);
+        if !self.exists(&prof_path) {
+            let profile = format!(
+                "# LegacyOS User Profile\nUSER={}\nHOME={}\nXDG_DESKTOP_DIR={}/Desktop\nXDG_DOCUMENTS_DIR={}/Documents\nXDG_DOWNLOAD_DIR={}/Downloads\n",
+                clean, home, home, home, home
+            );
+            self.write(&prof_path, profile.into_bytes());
+        }
+        let welcome_path = format!("{}/Desktop/Welcome.txt", home);
+        if !self.exists(&welcome_path) {
+            let msg = format!(
+                "Welcome to LegacyOS, {}!\n\nYour XDG directories are ready in {}:\n  Desktop, Documents, Downloads, Music, Pictures, Public, Templates, Videos, .local\n\nDouble-click desktop icons or launch Terminal, Files, Text Editor, Settings, and App Manager from the dock.\n",
+                clean, home
+            );
+            self.write(&welcome_path, msg.into_bytes());
+        }
     }
 
     pub fn inspect_ex(&self, path: &str) -> Result<(u64, Vec<String>), &'static str> {
@@ -324,6 +393,46 @@ pub fn ensure_default_etc_files() {
             vfs.mkdir(dir);
         }
     }
+    if !vfs.exists("/etc/passwd") {
+        let default_user = UserRecord {
+            username: String::from("user"),
+            full_name: String::from("LegacyOS User"),
+            uid: 1000,
+            role: UserRole::Standard,
+            home: String::from("/home/user"),
+        };
+        let passwd_txt = serialize_passwd(&[default_user]);
+        let shadow_txt = upsert_shadow_entry("", "user", 0x4C45_4755_0000_03E8, "user");
+        vfs.write("/etc/passwd", passwd_txt.into_bytes());
+        vfs.write("/etc/shadow", shadow_txt.into_bytes());
+    }
+    vfs.ensure_user_home_dirs_locked("user");
+    let passwd_txt = vfs
+        .read("/etc/passwd")
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    for u in parse_passwd(&passwd_txt) {
+        vfs.ensure_user_home_dirs_locked(&u.username);
+    }
+}
+
+pub fn ensure_user_home_dirs(username: &str) {
+    VFS.lock().ensure_user_home_dirs_locked(username);
+}
+
+pub fn active_home_for_session(session: &SessionContext) -> String {
+    if session.uid >= 1000 && !session.username.is_empty() {
+        return format!("/home/{}", session.username);
+    }
+    let passwd_txt = VFS
+        .lock()
+        .read("/etc/passwd")
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    if let Some(u) = parse_passwd(&passwd_txt).into_iter().find(|u| !u.home.is_empty()) {
+        return u.home;
+    }
+    String::from("/home/user")
 }
 
 pub fn seed_bootstrap_rpkg() -> Result<usize, &'static str> {

@@ -142,6 +142,149 @@ pub fn read_cmos_rtc() -> RtcDateTime {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TimezoneDef {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub offset_hours: i32,
+}
+
+pub const TIMEZONES: &[TimezoneDef] = &[
+    TimezoneDef { id: "UTC", label: "UTC+0  Coordinated Universal Time", offset_hours: 0 },
+    TimezoneDef { id: "Europe/London", label: "UTC+0  Europe / London (GMT)", offset_hours: 0 },
+    TimezoneDef { id: "Europe/Rome", label: "UTC+1  Europe / Rome / Berlin / Paris (CET)", offset_hours: 1 },
+    TimezoneDef { id: "Europe/Rome_DST", label: "UTC+2  Europe / Central Summer (CEST)", offset_hours: 2 },
+    TimezoneDef { id: "Europe/Athens", label: "UTC+2  Europe / Athens / Helsinki (EET)", offset_hours: 2 },
+    TimezoneDef { id: "America/New_York", label: "UTC-5  America / New York (EST)", offset_hours: -5 },
+    TimezoneDef { id: "America/Chicago", label: "UTC-6  America / Chicago (CST)", offset_hours: -6 },
+    TimezoneDef { id: "America/Los_Angeles", label: "UTC-8  America / Los Angeles (PST)", offset_hours: -8 },
+    TimezoneDef { id: "Asia/Tokyo", label: "UTC+9  Asia / Tokyo (JST)", offset_hours: 9 },
+];
+
+pub fn find_timezone(id: &str) -> Option<&'static TimezoneDef> {
+    let key = id.trim();
+    TIMEZONES.iter().find(|tz| tz.id.eq_ignore_ascii_case(key))
+}
+
+/// Converts a calendar UTC date-time to Unix seconds (exact civil calendar math).
+pub fn rtc_to_unix_secs(dt: RtcDateTime) -> u64 {
+    let mut y = dt.year as i64;
+    let m = (dt.month as i64).clamp(1, 12);
+    let d = (dt.day as i64).clamp(1, 31);
+    y -= if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400
+        + (dt.hour as i64) * 3600
+        + (dt.minute as i64) * 60
+        + (dt.second as i64);
+    secs.max(0) as u64
+}
+
+/// Converts Unix UTC seconds back to an `RtcDateTime`.
+pub fn unix_secs_to_rtc(secs: u64) -> RtcDateTime {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let rem = secs % 86_400;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }).clamp(1970, 2099) as u16;
+    RtcDateTime {
+        year,
+        month: m as u8,
+        day: d as u8,
+        hour: (rem / 3600) as u8,
+        minute: ((rem % 3600) / 60) as u8,
+        second: (rem % 60) as u8,
+    }
+}
+
+/// Applies an integer hour timezone offset (with proper calendar rollover).
+pub fn apply_tz_offset(dt: RtcDateTime, tz_hours: i32) -> RtcDateTime {
+    if tz_hours == 0 {
+        return dt;
+    }
+    let unix = rtc_to_unix_secs(dt) as i64;
+    let shifted = (unix + (tz_hours as i64) * 3600).max(0) as u64;
+    unix_secs_to_rtc(shifted)
+}
+
+#[inline]
+fn bin_to_bcd(v: u8) -> u8 {
+    ((v / 10) << 4) | (v % 10)
+}
+
+/// Writes an `RtcDateTime` (2000..=2099, UTC) directly into x86 CMOS RTC registers `0x70`/`0x71`.
+pub fn write_cmos_rtc(dt: RtcDateTime) -> Result<(), &'static str> {
+    if dt.year < 2000 || dt.year > 2099 {
+        return Err("CMOS RTC supports years 2000..=2099");
+    }
+    if !(1..=12).contains(&dt.month) || !(1..=31).contains(&dt.day) {
+        return Err("invalid month or day");
+    }
+    if dt.hour > 23 || dt.minute > 59 || dt.second > 59 {
+        return Err("invalid hour, minute, or second");
+    }
+
+    unsafe fn read_reg(reg: u8) -> u8 {
+        Port::<u8>::new(CMOS_ADDR_PORT).write(reg);
+        Port::<u8>::new(CMOS_DATA_PORT).read()
+    }
+    unsafe fn write_reg(reg: u8, val: u8) {
+        Port::<u8>::new(CMOS_ADDR_PORT).write(reg);
+        Port::<u8>::new(CMOS_DATA_PORT).write(val);
+    }
+
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        while (read_reg(RTC_REG_STATUS_A) & 0x80) != 0 {
+            core::hint::spin_loop();
+        }
+        let status_b = read_reg(RTC_REG_STATUS_B);
+        let is_binary = (status_b & 0x04) != 0;
+        let is_24h = (status_b & 0x02) != 0;
+
+        let yy = (dt.year - 2000) as u8;
+        let (sec, min, day, month, year) = if is_binary {
+            (dt.second, dt.minute, dt.day, dt.month, yy)
+        } else {
+            (
+                bin_to_bcd(dt.second),
+                bin_to_bcd(dt.minute),
+                bin_to_bcd(dt.day),
+                bin_to_bcd(dt.month),
+                bin_to_bcd(yy),
+            )
+        };
+        let hour = if is_24h {
+            if is_binary { dt.hour } else { bin_to_bcd(dt.hour) }
+        } else {
+            let pm = dt.hour >= 12;
+            let h12 = match dt.hour % 12 {
+                0 => 12,
+                v => v,
+            };
+            let enc = if is_binary { h12 } else { bin_to_bcd(h12) };
+            if pm { enc | 0x80 } else { enc }
+        };
+
+        write_reg(RTC_REG_SECONDS, sec);
+        write_reg(RTC_REG_MINUTES, min);
+        write_reg(RTC_REG_HOURS, hour);
+        write_reg(RTC_REG_DAY, day);
+        write_reg(RTC_REG_MONTH, month);
+        write_reg(RTC_REG_YEAR, year);
+    });
+    Ok(())
+}
+
 /// RSDP and HHDM offset recorded at boot, so power control works from anywhere (desktop, shell).
 static ACPI_ROOT: spin::Mutex<Option<(usize, u64)>> = spin::Mutex::new(None);
 

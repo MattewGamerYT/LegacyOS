@@ -12,6 +12,8 @@ pub enum Icon {
     Terminal,
     Files,
     Editor,
+    Browsy,
+    GpuTest,
     Monitor,
     Settings,
     About,
@@ -23,6 +25,8 @@ pub fn icon_for(app_id: &str) -> Icon {
         "terminal" => Icon::Terminal,
         "files" => Icon::Files,
         "editor" => Icon::Editor,
+        "browsy" => Icon::Browsy,
+        "gputest" => Icon::GpuTest,
         "monitor" => Icon::Monitor,
         "settings" => Icon::Settings,
         "calc" => Icon::Calc,
@@ -67,6 +71,21 @@ pub fn draw(r: &mut Renderer, clip: &Rect, icon: Icon, x: i32, y: i32) {
             for i in 0..5 {
                 px(r, c, x + 7, y + 5 + i * 3, 10, 1, 0x56649A);
             }
+        }
+        Icon::Browsy => {
+            r.fill_rounded_pub(Rect::new(x, y, 24, 24), 12, c, 0x2A78E4, 255);
+            r.fill_rounded_pub(Rect::new(x + 3, y + 3, 18, 18), 9, c, 0x54A5FF, 255);
+            px(r, c, x + 3, y + 11, 18, 2, 0xE8F3FF);
+            px(r, c, x + 11, y + 3, 2, 18, 0xE8F3FF);
+            r.fill_rounded_pub(Rect::new(x + 7, y + 7, 10, 10), 5, c, 0x1D54B5, 255);
+            r.fill_rounded_pub(Rect::new(x + 9, y + 9, 6, 6), 3, c, 0x8CE3B8, 255);
+        }
+        Icon::GpuTest => {
+            r.fill_rounded_pub(Rect::new(x, y, 24, 24), 5, c, 0x252A38, 255);
+            px(r, c, x + 6, y + 5, 12, 4, 0x58D1FF);
+            px(r, c, x + 4, y + 9, 8, 10, 0x3A9CE8);
+            px(r, c, x + 12, y + 9, 8, 10, 0x7A68F0);
+            px(r, c, x + 9, y + 11, 6, 5, 0xFFE073);
         }
         Icon::Monitor => {
             r.fill_rounded_pub(Rect::new(x, y, 24, 24), 5, c, 0x3A3A40, 255);

@@ -52,8 +52,11 @@ members = [
     "Packages/legacy-lib-color",
     "Packages/legacy-drv-rtl8169",
     "Packages/legacy-drv-e1000e",
+    "Packages/legacy-drv-pcnet",
     "Packages/legacy-drv-wifi",
     "Packages/legacy-drv-bluetooth",
+    "Packages/legacy-lib-py",
+    "Packages/legacy-lib-cc",
 ]
 
 [workspace.package]

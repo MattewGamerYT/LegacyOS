@@ -16,6 +16,7 @@ pub enum InputEvent {
     PointerLeave,
     PointerMotion { x: i32, y: i32 },
     PointerButton { button: u32, pressed: bool },
+    PointerAxis { axis: u32, delta: i32 },
     KeyboardEnter,
     KeyboardLeave,
     Key { code: u32, pressed: bool, shift: bool, ctrl: bool, alt: bool, ascii: u8 },
@@ -137,6 +138,10 @@ impl Connection {
                 evt::POINTER_BUTTON => self.events.push_back(InputEvent::PointerButton {
                     button: m.arg(2),
                     pressed: m.arg(3) == KEY_STATE_PRESSED,
+                }),
+                evt::POINTER_AXIS => self.events.push_back(InputEvent::PointerAxis {
+                    axis: m.arg(1),
+                    delta: m.arg(2) as i32,
                 }),
                 evt::KEYBOARD_ENTER => self.events.push_back(InputEvent::KeyboardEnter),
                 evt::KEYBOARD_LEAVE => self.events.push_back(InputEvent::KeyboardLeave),
@@ -277,7 +282,7 @@ pub struct Canvas<'a> {
     pub h: i32,
 }
 
-#[inline]
+#[inline(always)]
 fn blend(dst: u32, src: u32, a: u32) -> u32 {
     if a >= 255 {
         return src | 0xFF00_0000;
@@ -286,9 +291,12 @@ fn blend(dst: u32, src: u32, a: u32) -> u32 {
         return dst;
     }
     let inv = 255 - a;
-    let r = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * inv) / 255;
-    let g = (((src >> 8) & 255) * a + ((dst >> 8) & 255) * inv) / 255;
-    let b = ((src & 255) * a + (dst & 255) * inv) / 255;
+    let vr = ((src >> 16) & 255) * a + ((dst >> 16) & 255) * inv + 128;
+    let vg = ((src >> 8) & 255) * a + ((dst >> 8) & 255) * inv + 128;
+    let vb = (src & 255) * a + (dst & 255) * inv + 128;
+    let r = (vr + (vr >> 8)) >> 8;
+    let g = (vg + (vg >> 8)) >> 8;
+    let b = (vb + (vb >> 8)) >> 8;
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
@@ -333,32 +341,42 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_rounded(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let r = r.min(w / 2).min(h / 2).max(0);
-        for yy in 0..h {
-            for xx in 0..w {
-                let cx = if xx < r { r - xx } else if xx >= w - r { xx - (w - r) + 1 } else { 0 };
-                let cy = if yy < r { r - yy } else if yy >= h - r { yy - (h - r) + 1 } else { 0 };
-                if cx > 0 && cy > 0 {
-                    let d2 = (2 * cx - 1) * (2 * cx - 1) + (2 * cy - 1) * (2 * cy - 1);
-                    let lim = (2 * r) * (2 * r);
-                    if d2 > lim + 2 * r {
-                        continue;
-                    }
-                    if d2 > lim - 2 * r {
-                        let px = x + xx;
-                        let py = y + yy;
-                        if px >= 0 && py >= 0 && px < self.w && py < self.h {
-                            let i = (py * self.w + px) as usize;
-                            self.px[i] = blend(self.px[i], color, 128);
-                        }
-                        continue;
-                    }
-                }
+        if r == 0 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        self.fill_rect(x, y + r, w, h - 2 * r, color);
+        let lim = (2 * r) * (2 * r);
+        let solid = color | 0xFF00_0000;
+        for yy in (0..r).chain((h - r)..h) {
+            let py = y + yy;
+            if py < 0 || py >= self.h {
+                continue;
+            }
+            self.fill_rect(x + r, py, w - 2 * r, 1, color);
+            let cy = if yy < r { r - yy } else { yy - (h - r) + 1 };
+            let dy2 = (2 * cy - 1) * (2 * cy - 1);
+            let row_off = (py * self.w) as usize;
+            for xx in (0..r).chain((w - r)..w) {
                 let px = x + xx;
-                let py = y + yy;
-                if px >= 0 && py >= 0 && px < self.w && py < self.h {
-                    self.px[(py * self.w + px) as usize] = color | 0xFF00_0000;
+                if px < 0 || px >= self.w {
+                    continue;
                 }
+                let cx = if xx < r { r - xx } else { xx - (w - r) + 1 };
+                let d2 = (2 * cx - 1) * (2 * cx - 1) + dy2;
+                if d2 > lim + 2 * r {
+                    continue;
+                }
+                let i = row_off + px as usize;
+                self.px[i] = if d2 > lim - 2 * r {
+                    blend(self.px[i], color, 128)
+                } else {
+                    solid
+                };
             }
         }
     }

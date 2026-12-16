@@ -111,6 +111,55 @@ pub fn letterbox(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Placement {
     Placement { x: (dst_w - w) / 2, y: (dst_h - h) / 2, w, h }
 }
 
+/// Named display aspect ratio presets: `(label, width_parts, height_parts)`.
+/// `(0, 0)` marks Native or Free (unconstrained) aspect ratios.
+pub const ASPECT_PRESETS: &[(&str, u32, u32)] = &[
+    ("Free (custom)", 0, 0),
+    ("Native monitor", 0, 0),
+    ("16:9 (Widescreen)", 16, 9),
+    ("16:10 (Workstation)", 16, 10),
+    ("4:3 (Classic)", 4, 3),
+    ("5:4 (Square-ish)", 5, 4),
+    ("21:9 (Ultrawide)", 21, 9),
+    ("3:2 (Laptop)", 3, 2),
+];
+
+pub const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+/// Computes a rounded even height matching width `w` at aspect ratio `num:den`, clamped to valid bounds.
+pub fn height_for_aspect(w: u32, num: u32, den: u32) -> u32 {
+    if w == 0 || num == 0 || den == 0 {
+        return 480;
+    }
+    let h = ((w as u64 * den as u64 + (num as u64 / 2)) / num as u64) as u32;
+    h.clamp(480, 4320)
+}
+
+/// Computes a width matching height `h` at aspect ratio `num:den`.
+pub fn width_for_aspect(h: u32, num: u32, den: u32) -> u32 {
+    if h == 0 || num == 0 || den == 0 {
+        return 640;
+    }
+    let w = ((h as u64 * num as u64 + (den as u64 / 2)) / den as u64) as u32;
+    w.clamp(640, 7680)
+}
+
+/// Formats reduced integer ratio e.g. `"16:9"` or `"4:3"`.
+pub fn aspect_ratio_label(w: u32, h: u32) -> alloc::string::String {
+    if w == 0 || h == 0 {
+        return alloc::string::String::from("0:0");
+    }
+    let g = gcd_u32(w, h);
+    alloc::format!("{}:{}", w / g, h / g)
+}
+
 /// Colour grading parameters. All are percentages around a neutral point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grade {
@@ -313,48 +362,187 @@ pub fn scale(src: &[u32], sw: usize, sh: usize, dst: &mut [u32], dw: usize, dh: 
 /// Scales only destination rows `y0..y1`; used to present a damaged band without redoing everything.
 #[allow(clippy::too_many_arguments)]
 pub fn scale_rows(src: &[u32], sw: usize, sh: usize, dst: &mut [u32], dw: usize, dh: usize, y0: usize, y1: usize, q: ScaleQuality) {
-    for dy in y0..y1.min(dh) {
-        match q {
-            ScaleQuality::Nearest => {
+    let y_end = y1.min(dh);
+    if sw == 0 || sh == 0 || dw == 0 || y0 >= y_end {
+        return;
+    }
+    if sw == dw && sh == dh {
+        let off = y0 * dw;
+        let len = (y_end - y0) * dw;
+        dst[off..off + len].copy_from_slice(&src[off..off + len]);
+        return;
+    }
+    match q {
+        ScaleQuality::Nearest => {
+            // Precompute source X index once across all rows in this damage band.
+            let mut sx_map: Vec<usize> = Vec::with_capacity(dw);
+            for dx in 0..dw {
+                sx_map.push(dx * sw / dw);
+            }
+            for dy in y0..y_end {
                 let sy = dy * sh / dh;
-                let row = &src[sy * sw..sy * sw + sw];
-                for dx in 0..dw {
-                    dst[dy * dw + dx] = row[dx * sw / dw];
+                let srow = &src[sy * sw..sy * sw + sw];
+                let drow = &mut dst[dy * dw..dy * dw + dw];
+                for (dx, &sx) in sx_map.iter().enumerate() {
+                    drow[dx] = srow[sx];
                 }
             }
-            ScaleQuality::Bilinear => {
-                // Pixel-centre mapping in 8.8 fixed point.
+        }
+        ScaleQuality::Bilinear => {
+            // Precompute horizontal filter taps (x0, x1, wx) once per band instead of 64-bit dividing per pixel.
+            let mut x_taps: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+            for dx in 0..dw {
+                let fx = (((dx as u64 * 2 + 1) * sw as u64 * 256) / (dw as u64 * 2)) as i64 - 128;
+                let fx = fx.max(0);
+                let x_0 = ((fx >> 8) as usize).min(sw - 1);
+                let x_1 = (x_0 + 1).min(sw - 1);
+                let wx = (fx & 0xFF) as u32;
+                x_taps.push((x_0, x_1, wx));
+            }
+            for dy in y0..y_end {
+                // Pixel-centre vertical mapping in 8.8 fixed point.
                 let fy = (((dy as u64 * 2 + 1) * sh as u64 * 256) / (dh as u64 * 2)) as i64 - 128;
                 let fy = fy.max(0);
                 let y_0 = ((fy >> 8) as usize).min(sh - 1);
                 let y_1 = (y_0 + 1).min(sh - 1);
                 let wy = (fy & 0xFF) as u32;
-                for dx in 0..dw {
-                    let fx = (((dx as u64 * 2 + 1) * sw as u64 * 256) / (dw as u64 * 2)) as i64 - 128;
-                    let fx = fx.max(0);
-                    let x_0 = ((fx >> 8) as usize).min(sw - 1);
-                    let x_1 = (x_0 + 1).min(sw - 1);
-                    let wx = (fx & 0xFF) as u32;
-                    let p00 = src[y_0 * sw + x_0];
-                    let p10 = src[y_0 * sw + x_1];
-                    let p01 = src[y_1 * sw + x_0];
-                    let p11 = src[y_1 * sw + x_1];
-                    dst[dy * dw + dx] = bilerp(p00, p10, p01, p11, wx, wy);
+                let inv_wy = 256 - wy;
+                let r0 = &src[y_0 * sw..y_0 * sw + sw];
+                let r1 = &src[y_1 * sw..y_1 * sw + sw];
+                let drow = &mut dst[dy * dw..dy * dw + dw];
+                for (dx, &(x_0, x_1, wx)) in x_taps.iter().enumerate() {
+                    drow[dx] = bilerp_fast(r0[x_0], r0[x_1], r1[x_0], r1[x_1], wx, wy, inv_wy);
                 }
             }
         }
     }
 }
 
-#[inline]
-fn bilerp(p00: u32, p10: u32, p01: u32, p11: u32, wx: u32, wy: u32) -> u32 {
-    let ch = |shift: u32| -> u32 {
-        let c = |p: u32| (p >> shift) & 0xFF;
-        let top = c(p00) * (256 - wx) + c(p10) * wx;
-        let bot = c(p01) * (256 - wx) + c(p11) * wx;
-        ((top * (256 - wy) + bot * wy + 32768) >> 16).min(255)
-    };
-    0xFF00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+/// Precomputed per-axis resampling taps for zero-allocation damaged-rectangle scaling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScalePlan {
+    pub sw: usize,
+    pub sh: usize,
+    pub dw: usize,
+    pub dh: usize,
+    pub nx_map: Vec<usize>,
+    pub ny_map: Vec<usize>,
+    pub bx_taps: Vec<(usize, usize, u32)>,
+    pub by_taps: Vec<(usize, usize, u32)>,
+}
+
+impl ScalePlan {
+    pub fn new(sw: usize, sh: usize, dw: usize, dh: usize) -> Self {
+        let mut nx_map = Vec::with_capacity(dw);
+        let mut bx_taps = Vec::with_capacity(dw);
+        if sw > 0 && dw > 0 {
+            for dx in 0..dw {
+                nx_map.push(dx * sw / dw);
+                let fx = (((dx as u64 * 2 + 1) * sw as u64 * 256) / (dw as u64 * 2)) as i64 - 128;
+                let fx = fx.max(0);
+                let x_0 = ((fx >> 8) as usize).min(sw - 1);
+                let x_1 = (x_0 + 1).min(sw - 1);
+                let wx = (fx & 0xFF) as u32;
+                bx_taps.push((x_0, x_1, wx));
+            }
+        }
+        let mut ny_map = Vec::with_capacity(dh);
+        let mut by_taps = Vec::with_capacity(dh);
+        if sh > 0 && dh > 0 {
+            for dy in 0..dh {
+                ny_map.push(dy * sh / dh);
+                let fy = (((dy as u64 * 2 + 1) * sh as u64 * 256) / (dh as u64 * 2)) as i64 - 128;
+                let fy = fy.max(0);
+                let y_0 = ((fy >> 8) as usize).min(sh - 1);
+                let y_1 = (y_0 + 1).min(sh - 1);
+                let wy = (fy & 0xFF) as u32;
+                by_taps.push((y_0, y_1, wy));
+            }
+        }
+        Self { sw, sh, dw, dh, nx_map, ny_map, bx_taps, by_taps }
+    }
+}
+
+/// Scales only destination columns `x0..x1` and rows `y0..y1` using a precomputed [`ScalePlan`]
+/// without per-frame heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_rect_planned(
+    src: &[u32],
+    dst: &mut [u32],
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    q: ScaleQuality,
+    plan: &ScalePlan,
+) {
+    let (sw, sh, dw, dh) = (plan.sw, plan.sh, plan.dw, plan.dh);
+    let x_start = x0.min(dw);
+    let x_end = x1.min(dw);
+    let y_end = y1.min(dh);
+    if sw == 0 || sh == 0 || dw == 0 || x_start >= x_end || y0 >= y_end {
+        return;
+    }
+    if sw == dw && sh == dh {
+        let span = x_end - x_start;
+        for dy in y0..y_end {
+            let off = dy * dw + x_start;
+            dst[off..off + span].copy_from_slice(&src[off..off + span]);
+        }
+        return;
+    }
+    match q {
+        ScaleQuality::Nearest => {
+            let sx_slice = &plan.nx_map[x_start..x_end];
+            for dy in y0..y_end {
+                let sy = plan.ny_map[dy];
+                let srow = &src[sy * sw..sy * sw + sw];
+                let drow = &mut dst[dy * dw + x_start..dy * dw + x_end];
+                for (d, &sx) in drow.iter_mut().zip(sx_slice.iter()) {
+                    *d = srow[sx];
+                }
+            }
+        }
+        ScaleQuality::Bilinear => {
+            let xt_slice = &plan.bx_taps[x_start..x_end];
+            for dy in y0..y_end {
+                let (y_0, y_1, wy) = plan.by_taps[dy];
+                let inv_wy = 256 - wy;
+                let r0 = &src[y_0 * sw..y_0 * sw + sw];
+                let r1 = &src[y_1 * sw..y_1 * sw + sw];
+                let drow = &mut dst[dy * dw + x_start..dy * dw + x_end];
+                for (d, &(x_0, x_1, wx)) in drow.iter_mut().zip(xt_slice.iter()) {
+                    *d = bilerp_fast(r0[x_0], r0[x_1], r1[x_0], r1[x_1], wx, wy, inv_wy);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn bilerp_fast(p00: u32, p10: u32, p01: u32, p11: u32, wx: u32, wy: u32, inv_wy: u32) -> u32 {
+    let inv_wx = 256 - wx;
+    let rb00 = p00 & 0x00FF_00FF;
+    let rb10 = p10 & 0x00FF_00FF;
+    let rb01 = p01 & 0x00FF_00FF;
+    let rb11 = p11 & 0x00FF_00FF;
+    let top_r = ((rb00 >> 16) * inv_wx) + ((rb10 >> 16) * wx);
+    let bot_r = ((rb01 >> 16) * inv_wx) + ((rb11 >> 16) * wx);
+    let r = ((top_r * inv_wy + bot_r * wy + 32768) >> 16).min(255);
+
+    let top_b = ((rb00 & 0xFF) * inv_wx) + ((rb10 & 0xFF) * wx);
+    let bot_b = ((rb01 & 0xFF) * inv_wx) + ((rb11 & 0xFF) * wx);
+    let b = ((top_b * inv_wy + bot_b * wy + 32768) >> 16).min(255);
+
+    let g00 = (p00 >> 8) & 0xFF;
+    let g10 = (p10 >> 8) & 0xFF;
+    let g01 = (p01 >> 8) & 0xFF;
+    let g11 = (p11 >> 8) & 0xFF;
+    let top_g = g00 * inv_wx + g10 * wx;
+    let bot_g = g01 * inv_wx + g11 * wx;
+    let g = ((top_g * inv_wy + bot_g * wy + 32768) >> 16).min(255);
+
+    0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
 /// Frame pacing: given a refresh cap and a TSC rate, how many TSC ticks one frame may take.

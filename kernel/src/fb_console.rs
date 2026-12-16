@@ -1,10 +1,21 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use legacy_lib_gfx::SurfaceDesc;
 use legacy_lib_ui::{ConsoleTheme, THEME_FREEBSD_VT};
 use limine::framebuffer::Framebuffer;
 use spin::Mutex;
+
+static TUI_TOOK_SCREEN: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_tui_framebuffer_used() {
+    TUI_TOOK_SCREEN.store(true, Ordering::Release);
+}
+
+pub fn take_tui_framebuffer_used() -> bool {
+    TUI_TOOK_SCREEN.swap(false, Ordering::AcqRel)
+}
 
 /// Authentic FreeBSD `vt(4)` / `syscons` crisp 8x16 bitmap font.
 pub const fn glyph_8x16(ch: u8) -> [u8; 16] {
@@ -473,6 +484,7 @@ pub fn set_hostname(name: &str) {
 }
 
 pub fn restore_console_view() {
+    TUI_TOOK_SCREEN.store(true, Ordering::Release);
     x86_64::instructions::interrupts::without_interrupts(|| {
         if let Some(ref mut con) = *FB_CONSOLE.lock() {
             con.restore_full_view();

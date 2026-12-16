@@ -246,7 +246,7 @@ pub fn parse_udp<'a>(src_ip: [u8; 4], dst_ip: [u8; 4], p: &'a [u8]) -> Result<(u
     if get16(p, 6) != 0 {
         // Verify: recompute with checksum field zeroed.
         let mut sum_ok = false;
-        let mut tmp = [0u8; 1500];
+        let mut tmp = [0u8; 2048];
         if len <= tmp.len() {
             tmp[..len].copy_from_slice(&p[..len]);
             let got = get16(&tmp, 6);
@@ -261,6 +261,107 @@ pub fn parse_udp<'a>(src_ip: [u8; 4], dst_ip: [u8; 4], p: &'a [u8]) -> Result<(u
     Ok((get16(p, 0), get16(p, 2), &p[UDP_HDR..len]))
 }
 
+// ---------------------------------------------------------------- TCP
+pub const TCP_HDR: usize = 20;
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct TcpHeader {
+    pub sport: u16,
+    pub dport: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub data_offset_bytes: u8,
+    pub flags: u8,
+    pub window: u16,
+}
+
+fn tcp_pseudo_checksum(src: [u8; 4], dst: [u8; 4], tcp: &[u8], zero_csum_field: bool) -> u16 {
+    let mut sum: u32 = 0;
+    let add_slice = |sum: &mut u32, b: &[u8]| {
+        let mut it = b.chunks_exact(2);
+        for c in &mut it {
+            *sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if let [l] = it.remainder() {
+            *sum += (*l as u32) << 8;
+        }
+    };
+    add_slice(&mut sum, &src);
+    add_slice(&mut sum, &dst);
+    sum += PROTO_TCP as u32;
+    sum += tcp.len() as u32;
+    if zero_csum_field && tcp.len() >= 18 {
+        add_slice(&mut sum, &tcp[..16]);
+        add_slice(&mut sum, &tcp[18..]);
+    } else {
+        add_slice(&mut sum, tcp);
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub fn write_tcp(
+    out: &mut [u8],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Result<usize, NetError> {
+    let n = TCP_HDR + payload.len();
+    if out.len() < n {
+        return Err(NetError::BufferTooSmall);
+    }
+    put16(out, 0, sport);
+    put16(out, 2, dport);
+    out[4..8].copy_from_slice(&seq.to_be_bytes());
+    out[8..12].copy_from_slice(&ack.to_be_bytes());
+    out[12] = 0x50; // 5 * 4 = 20-byte header
+    out[13] = flags;
+    put16(out, 14, window);
+    put16(out, 16, 0);
+    put16(out, 18, 0);
+    out[TCP_HDR..n].copy_from_slice(payload);
+    let c = tcp_pseudo_checksum(src_ip, dst_ip, &out[..n], false);
+    put16(out, 16, c);
+    Ok(n)
+}
+
+pub fn parse_tcp<'a>(src_ip: [u8; 4], dst_ip: [u8; 4], p: &'a [u8]) -> Result<(TcpHeader, &'a [u8]), NetError> {
+    if p.len() < TCP_HDR {
+        return Err(NetError::Truncated);
+    }
+    let data_offset_bytes = (p[12] >> 4) * 4;
+    if (data_offset_bytes as usize) < TCP_HDR || (data_offset_bytes as usize) > p.len() {
+        return Err(NetError::Malformed);
+    }
+    let got = get16(p, 16);
+    if tcp_pseudo_checksum(src_ip, dst_ip, p, true) != got {
+        return Err(NetError::BadChecksum);
+    }
+    let hdr = TcpHeader {
+        sport: get16(p, 0),
+        dport: get16(p, 2),
+        seq: u32::from_be_bytes([p[4], p[5], p[6], p[7]]),
+        ack: u32::from_be_bytes([p[8], p[9], p[10], p[11]]),
+        data_offset_bytes,
+        flags: p[13],
+        window: get16(p, 14),
+    };
+    Ok((hdr, &p[data_offset_bytes as usize..]))
+}
+
 // ---------------------------------------------------------------- DHCP
 pub const DHCP_MAGIC: [u8; 4] = [99, 130, 83, 99];
 pub const DHCP_DISCOVER: u8 = 1;
@@ -271,7 +372,7 @@ pub const DHCP_ACK: u8 = 5;
 /// Builds a DHCP client message (DISCOVER or REQUEST). `requested`/`server` are used for REQUEST.
 pub fn write_dhcp_client(out: &mut [u8], msg_type: u8, xid: u32, mac: [u8; 6], requested: Option<[u8; 4]>, server: Option<[u8; 4]>) -> Result<usize, NetError> {
     const FIXED: usize = 240;
-    if out.len() < FIXED + 32 {
+    if out.len() < FIXED + 36 {
         return Err(NetError::BufferTooSmall);
     }
     out[..FIXED].fill(0);
@@ -297,6 +398,10 @@ pub fn write_dhcp_client(out: &mut [u8], msg_type: u8, xid: u32, mac: [u8; 6], r
     }
     out[i..i + 6].copy_from_slice(&[55, 4, 1, 3, 6, 51]); // mask, router, dns, lease
     i += 6;
+    // Option 61: Client Identifier (type 1 = Ethernet + 6-byte MAC) for strict routers/DHCP servers.
+    out[i..i + 3].copy_from_slice(&[61, 7, 1]);
+    out[i + 3..i + 9].copy_from_slice(&mac);
+    i += 9;
     out[i] = 255;
     i += 1;
     Ok(i)
@@ -307,6 +412,7 @@ pub struct DhcpLease {
     pub msg_type: u8,
     pub xid: u32,
     pub your_ip: [u8; 4],
+    pub siaddr: [u8; 4],
     pub server: [u8; 4],
     pub mask: [u8; 4],
     pub router: [u8; 4],
@@ -323,6 +429,7 @@ pub fn parse_dhcp_server(p: &[u8]) -> Result<DhcpLease, NetError> {
     }
     let mut l = DhcpLease { xid: u32::from_be_bytes([p[4], p[5], p[6], p[7]]), ..Default::default() };
     l.your_ip.copy_from_slice(&p[16..20]);
+    l.siaddr.copy_from_slice(&p[20..24]);
     let mut i = 240;
     while i < p.len() {
         let code = p[i];

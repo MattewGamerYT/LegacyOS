@@ -5,6 +5,9 @@
 //! `NicPort`. What this module does NOT include, and what a real RTL8111H also needs, is the
 //! per-revision hardware start-up sequence and PHY/MAC firmware patches: see `HW_INIT_NOTE`.
 
+pub const REG_IDR0: usize = 0x00;
+pub const REG_MAR0: usize = 0x08;
+pub const REG_MAR4: usize = 0x0C;
 pub const REG_TX_DESC_LO: usize = 0x20;
 pub const REG_TX_DESC_HI: usize = 0x24;
 pub const REG_CHIP_CMD: usize = 0x37;
@@ -13,12 +16,27 @@ pub const REG_INTR_MASK: usize = 0x3C;
 pub const REG_INTR_STATUS: usize = 0x3E;
 pub const REG_TX_CONFIG: usize = 0x40;
 pub const REG_RX_CONFIG: usize = 0x44;
+pub const REG_RX_MISSED: usize = 0x4C;
 pub const REG_CFG9346: usize = 0x50;
+pub const REG_CONFIG1: usize = 0x52;
+pub const REG_CONFIG2: usize = 0x53;
+pub const REG_CONFIG3: usize = 0x54;
+pub const REG_CONFIG4: usize = 0x55;
+pub const REG_CONFIG5: usize = 0x56;
+pub const REG_PHYAR: usize = 0x60;
+pub const REG_PHY_STATUS: usize = 0x6C;
+pub const REG_TX_POLL_8125: usize = 0x90;
+pub const REG_GPHY_OCP: usize = 0xB8;
+pub const REG_MCU: usize = 0xD3;
 pub const REG_RX_MAX_SIZE: usize = 0xDA;
 pub const REG_CPLUS_CMD: usize = 0xE0;
 pub const REG_RX_DESC_LO: usize = 0xE4;
 pub const REG_RX_DESC_HI: usize = 0xE8;
 pub const REG_MAX_TX_PACKET: usize = 0xEC;
+pub const REG_MISC: usize = 0xF0;
+
+pub const MISC_RXDV_GATED_EN: u32 = 1 << 19;
+pub const MISC_PWM_EN: u32 = 1 << 22;
 
 pub const CFG9346_UNLOCK: u8 = 0xC0;
 pub const CFG9346_LOCK: u8 = 0x00;
@@ -27,6 +45,16 @@ pub const CMD_RX_ENABLE: u8 = 1 << 3;
 pub const CMD_TX_ENABLE: u8 = 1 << 2;
 /// Writing this to `TxPoll` tells the chip to fetch the normal-priority TX queue (NPQ).
 pub const TX_POLL_NPQ: u8 = 1 << 6;
+pub const TX_POLL_8125_NPQ: u8 = 1 << 0;
+pub const NOW_IS_OOB: u8 = 1 << 7;
+
+pub const PHYAR_FLAG: u32 = 1 << 31;
+pub const OCPAR_FLAG: u32 = 0x8000_0000;
+pub const OCP_STD_PHY_BASE: u32 = 0xA400;
+pub const CPLUS_MUL_RW: u16 = 1 << 3;
+pub const CPLUS_DAC: u16 = 1 << 4;
+pub const CPLUS_RX_CHKSUM: u16 = 1 << 5;
+pub const CPLUS_RX_VLAN: u16 = 1 << 6;
 
 pub const DESC_OWN: u32 = 1 << 31;
 pub const RING_END: u32 = 1 << 30;
@@ -42,11 +70,10 @@ pub const MIN_FRAME: usize = 14;
 pub const MAX_FRAME: usize = 1518;
 pub const FCS_LEN: usize = 4;
 
-/// Not done here, and required on real RTL8168 silicon (see `r8169_main.c`: `rtl_hw_start_8168*`,
-/// `rtl_hw_init_8168g`, firmware patching via `rtl_fw_*`). The engine below can only be expected to
-/// move frames on a chip that is usable with this minimal setup (for example after the firmware of
-/// the board has configured it); a cold RTL8111H needs its revision-specific sequence.
-pub const HW_INIT_NOTE: &str = "RTL8168 revision-specific start-up and PHY firmware are not implemented";
+/// Cold RTL8111/8168 silicon brings up the MAC DMA rings, clears CPlus offloads, unlocks Cfg9346,
+/// wakes the MII PHY via `PHYAR`, and starts Gigabit/100M auto-negotiation; optional vendor MCU
+/// microcode RAM patches are not embedded.
+pub const HW_INIT_NOTE: &str = "RTL8111/8168 MAC/PHY MDIO bring-up active (vendor MCU RAM patches omitted)";
 
 /// One 16-byte hardware descriptor.
 #[repr(C)]

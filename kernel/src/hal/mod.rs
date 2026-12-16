@@ -28,6 +28,17 @@ pub struct PlatformReport {
     pub usb_driver: &'static str,
 }
 
+#[derive(Debug, Clone)]
+pub struct DetailedHardware {
+    pub environment: &'static str,
+    pub board_chipset: String,
+    pub gpu_name: &'static str,
+    pub nic_names: Vec<String>,
+    pub storage_names: Vec<String>,
+    pub audio_names: Vec<String>,
+    pub usb_names: Vec<String>,
+}
+
 pub fn pci_vendor_name(vendor_id: u16) -> &'static str {
     match vendor_id {
         VENDOR_AMD | VENDOR_AMD_HOST => "AMD",
@@ -206,13 +217,36 @@ pub fn detect_hardware_profile(cpu: &CpuTopology, pci: &[PciFunction]) -> Platfo
         (false, false) => "drv_generic.kl (USB Fallback)",
     };
 
+    let detect_net_driver = || -> &'static str {
+        if pci.iter().any(|d| legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id)) {
+            "drv_e1000.kl (82540EM/82543GC/82545EM)"
+        } else if pci.iter().any(|d| legacy_drv_e1000e::drv_e1000e_match(d.vendor_id, d.device_id)) {
+            "drv_e1000e.kl (PCIe GbE)"
+        } else if pci.iter().any(|d| legacy_drv_rtl8169::drv_rtl8169_match(d.vendor_id, d.device_id)) {
+            "drv_rtl8169.kl (RTL8111/8168 GbE)"
+        } else if pci.iter().any(|d| legacy_drv_pcnet::drv_pcnet_match(d.vendor_id, d.device_id)) {
+            "drv_pcnet.kl (AMD PCnet-FAST III)"
+        } else if pci.iter().any(|d| {
+            legacy_drv_virtio::drv_virtio_match(d.vendor_id, d.device_id)
+                && matches!(
+                    legacy_drv_virtio::classify_virtio_device(d.device_id),
+                    legacy_drv_virtio::VirtioDeviceKind::Network
+                )
+        }) {
+            "drv_virtio.kl (VirtIO-Net)"
+        } else {
+            "drv_generic.kl (PCI NIC)"
+        }
+    };
+
     if has_vbox_pci || cpu.hypervisor_sig.contains("VBox") {
+        let net_drv = detect_net_driver();
         return PlatformReport {
             profile: HardwareProfile::VirtualBox,
-            profile_name: "Oracle VirtualBox VM (VMSVGA + e1000 + AHCI)",
+            profile_name: "Oracle VirtualBox VM (VMMDev + VBE/VMSVGA + e1000/PCnet/VirtIO + AHCI)",
             hypervisor_sig: cpu.hypervisor_sig.clone(),
             gpu_driver: "drv_vbox.kl + UEFI GOP",
-            net_driver: "drv_e1000.kl (82540EM)",
+            net_driver: net_drv,
             storage_driver: "drv_ahci.kl + drv_ata.kl",
             usb_driver,
         };
@@ -225,14 +259,12 @@ pub fn detect_hardware_profile(cpu: &CpuTopology, pci: &[PciFunction]) -> Platfo
             hypervisor_sig: cpu.hypervisor_sig.clone(),
             gpu_driver: if has_amd_gpu {
                 "drv_amdgpu.kl (RDNA/Vega Optimized) + drv_hdmi.kl"
+            } else if has_nvidia_gpu {
+                "drv_nvidia.kl (GeForce/RTX Probe) + AMD Zen Host"
             } else {
                 "drv_generic.kl + AMD Zen Host"
             },
-            net_driver: if pci.iter().any(|d| legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id)) {
-                "drv_e1000.kl"
-            } else {
-                "drv_generic.kl (PCI NIC)"
-            },
+            net_driver: detect_net_driver(),
             storage_driver: "drv_nvme.kl + drv_ahci.kl",
             usb_driver,
         };
@@ -244,28 +276,98 @@ pub fn detect_hardware_profile(cpu: &CpuTopology, pci: &[PciFunction]) -> Platfo
             profile_name: "x86_64 PC + NVIDIA GPU (drv_nvidia.kl + Generic)",
             hypervisor_sig: cpu.hypervisor_sig.clone(),
             gpu_driver: "drv_nvidia.kl (GeForce/RTX Probe) + UEFI GOP",
-            net_driver: if pci.iter().any(|d| legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id)) {
-                "drv_e1000.kl"
-            } else {
-                "drv_generic.kl (PCI NIC)"
-            },
+            net_driver: detect_net_driver(),
             storage_driver: "drv_nvme.kl + drv_ahci.kl + drv_generic.kl",
             usb_driver,
         };
     }
 
+    let profile_name = if cpu.is_hypervisor {
+        if cpu.hypervisor_sig.contains("KVM") || cpu.hypervisor_sig.contains("TCG") {
+            "QEMU/KVM Virtual Machine (VirtIO + Generic x86_64)"
+        } else if cpu.hypervisor_sig.contains("VMware") {
+            "VMware Virtual Machine (Generic x86_64)"
+        } else {
+            "x86_64 Hypervisor Guest (Universal Drivers)"
+        }
+    } else if cpu.vendor == "GenuineIntel" {
+        "Intel Bare-Metal PC (UEFI GOP + Generic x86_64)"
+    } else {
+        "Generic x86_64 Machine (Universal Fallback Drivers)"
+    };
+
     PlatformReport {
         profile: HardwareProfile::GenericX86_64,
-        profile_name: "Generic x86_64 Machine (Universal Fallback Drivers)",
+        profile_name,
         hypervisor_sig: cpu.hypervisor_sig.clone(),
         gpu_driver: "drv_generic.kl (UEFI GOP)",
-        net_driver: if pci.iter().any(|d| legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id)) {
-            "drv_e1000.kl"
-        } else {
-            "drv_generic.kl (NIC)"
-        },
+        net_driver: detect_net_driver(),
         storage_driver: "drv_ahci.kl + drv_nvme.kl + drv_ata.kl",
         usb_driver,
+    }
+}
+
+pub fn detect_detailed_components(cpu: &CpuTopology, pci: &[PciFunction]) -> DetailedHardware {
+    let profile = detect_hardware_profile(cpu, pci);
+    let environment = if profile.profile == HardwareProfile::VirtualBox {
+        "Oracle VirtualBox Guest VM"
+    } else if cpu.is_hypervisor {
+        if cpu.hypervisor_sig.contains("KVM") || cpu.hypervisor_sig.contains("TCG") {
+            "QEMU / KVM Virtual Machine"
+        } else if cpu.hypervisor_sig.contains("VMware") {
+            "VMware Virtual Machine"
+        } else {
+            "Virtual Machine (Hypervisor)"
+        }
+    } else {
+        "Bare-Metal Physical PC"
+    };
+
+    let host_bridge = pci
+        .iter()
+        .find(|d| d.class_code == 0x06 && d.subclass == 0x00)
+        .map(|d| alloc::format!("{} {:04x}:{:04x}", pci_vendor_name(d.vendor_id), d.vendor_id, d.device_id));
+    let lpc_bridge = pci
+        .iter()
+        .find(|d| d.class_code == 0x06 && d.subclass == 0x01)
+        .map(|d| d.description);
+    let board_chipset = match (host_bridge, lpc_bridge) {
+        (Some(h), Some(l)) => alloc::format!("{} | {}", h, l),
+        (Some(h), None) => h,
+        (None, Some(l)) => String::from(l),
+        (None, None) => String::from(environment),
+    };
+
+    let gpu_name = pci
+        .iter()
+        .find(|d| d.class_code == 0x03)
+        .map(|d| d.description)
+        .unwrap_or("UEFI GOP Framebuffer");
+
+    let mut nic_names = Vec::new();
+    let mut storage_names = Vec::new();
+    let mut audio_names = Vec::new();
+    let mut usb_names = Vec::new();
+    for d in pci {
+        if d.class_code == 0x02 {
+            nic_names.push(alloc::format!("{} ({:04x}:{:04x})", d.description, d.vendor_id, d.device_id));
+        } else if d.class_code == 0x01 {
+            storage_names.push(alloc::format!("{} ({:04x}:{:04x})", d.description, d.vendor_id, d.device_id));
+        } else if d.class_code == 0x04 {
+            audio_names.push(alloc::format!("{} ({:04x}:{:04x})", d.description, d.vendor_id, d.device_id));
+        } else if d.class_code == 0x0C && d.subclass == 0x03 {
+            usb_names.push(alloc::format!("{} ({:04x}:{:04x})", d.description, d.vendor_id, d.device_id));
+        }
+    }
+
+    DetailedHardware {
+        environment,
+        board_chipset,
+        gpu_name,
+        nic_names,
+        storage_names,
+        audio_names,
+        usb_names,
     }
 }
 
@@ -287,6 +389,9 @@ pub fn bind_pci_driver(d: &PciFunction, profile: HardwareProfile) -> &'static st
     }
     if legacy_drv_rtl8169::drv_rtl8169_match(d.vendor_id, d.device_id) {
         return "drv_rtl8169.kl";
+    }
+    if legacy_drv_pcnet::drv_pcnet_match(d.vendor_id, d.device_id) {
+        return "drv_pcnet.kl";
     }
     if legacy_drv_wifi::drv_wifi_match(d.class_code, d.subclass) {
         return "drv_wifi.kl (identify only, firmware required)";
@@ -370,6 +475,34 @@ pub unsafe fn pci_read_io_bar(bus: u8, dev: u8, func: u8, bar_offset: u8) -> u16
     (lo & 0xFFFC) as u16
 }
 
+/// Scans BAR0..BAR5 (`0x10..=0x24`) for the first valid PCI I/O BAR.
+pub unsafe fn pci_find_io_bar(bus: u8, dev: u8, func: u8) -> u16 {
+    for off in [0x10u8, 0x14, 0x18, 0x1C, 0x20, 0x24] {
+        let port = pci_read_io_bar(bus, dev, func, off);
+        if port != 0 {
+            return port;
+        }
+    }
+    0
+}
+
+/// Scans BAR0..BAR5 (`0x10..=0x24`) for the first valid PCI MMIO BAR.
+pub unsafe fn pci_find_mmio_bar(bus: u8, dev: u8, func: u8) -> u64 {
+    let mut off = 0x10u8;
+    while off <= 0x24 {
+        let lo = pci_read_u32(bus, dev, func, off);
+        if lo != 0 && lo != 0xFFFF_FFFF && (lo & 0x01) == 0 {
+            let addr = pci_read_bar64(bus, dev, func, off);
+            if addr != 0 {
+                return addr;
+            }
+        }
+        let bar_type = (lo >> 1) & 0x03;
+        off += if (lo & 0x01) == 0 && bar_type == 0x02 { 8 } else { 4 };
+    }
+    0
+}
+
 pub unsafe fn pci_enable_mmio_busmaster(bus: u8, dev: u8, func: u8) {
     let cmd_sts = pci_read_u32(bus, dev, func, 0x04);
     let new_cmd = (cmd_sts & 0xFFFF) | 0x0006;
@@ -384,6 +517,79 @@ pub unsafe fn pci_enable_io_busmaster(bus: u8, dev: u8, func: u8) {
     if new_cmd != (cmd_sts & 0xFFFF) {
         pci_write_u32(bus, dev, func, 0x04, (cmd_sts & 0xFFFF_0000) | new_cmd);
     }
+}
+
+pub unsafe fn pci_enable_all_busmaster(bus: u8, dev: u8, func: u8) {
+    let cmd_sts = pci_read_u32(bus, dev, func, 0x04);
+    let new_cmd = (cmd_sts & 0xFFFF) | 0x0007;
+    if new_cmd != (cmd_sts & 0xFFFF) {
+        pci_write_u32(bus, dev, func, 0x04, (cmd_sts & 0xFFFF_0000) | new_cmd);
+    }
+}
+
+/// Ensures PCI Power Management capability (`0x01`) is in D0 (`PMCSR[1:0] == 0`) so cold
+/// UEFI/BIOS-parked Ethernet controllers respond to MMIO/PHY/DMA cycles.
+pub unsafe fn pci_ensure_d0(bus: u8, dev: u8, func: u8) {
+    let cmd_sts = pci_read_u32(bus, dev, func, 0x04);
+    let status = (cmd_sts >> 16) as u16;
+    if (status & (1 << 4)) == 0 {
+        return;
+    }
+    let mut cap_ptr = (pci_read_u32(bus, dev, func, 0x34) & 0xFC) as u8;
+    for _ in 0..32u8 {
+        if cap_ptr < 0x40 {
+            break;
+        }
+        let cap_hdr = pci_read_u32(bus, dev, func, cap_ptr);
+        let cap_id = (cap_hdr & 0xFF) as u8;
+        let next = ((cap_hdr >> 8) & 0xFC) as u8;
+        if cap_id == 0x01 {
+            let pmcsr = pci_read_u32(bus, dev, func, cap_ptr.saturating_add(4));
+            if (pmcsr & 0x03) != 0 {
+                pci_write_u32(bus, dev, func, cap_ptr.saturating_add(4), pmcsr & !0x03);
+                for _ in 0..50_000u32 {
+                    core::hint::spin_loop();
+                }
+            }
+            return;
+        }
+        if next == cap_ptr {
+            break;
+        }
+        cap_ptr = next;
+    }
+}
+
+/// Reads the negotiated PCI Express `(gen, width)` from PCIe Capability ID `0x10` Link Status (`+0x12`).
+pub unsafe fn pci_read_pcie_link(bus: u8, dev: u8, func: u8) -> Option<(u8, u8)> {
+    let cmd_sts = pci_read_u32(bus, dev, func, 0x04);
+    let status = (cmd_sts >> 16) as u16;
+    if (status & (1 << 4)) == 0 {
+        return None;
+    }
+    let mut cap_ptr = (pci_read_u32(bus, dev, func, 0x34) & 0xFC) as u8;
+    for _ in 0..32u8 {
+        if cap_ptr < 0x40 {
+            break;
+        }
+        let cap_hdr = pci_read_u32(bus, dev, func, cap_ptr);
+        let cap_id = (cap_hdr & 0xFF) as u8;
+        let next = ((cap_hdr >> 8) & 0xFC) as u8;
+        if cap_id == 0x10 {
+            let link_sts = (pci_read_u32(bus, dev, func, cap_ptr.saturating_add(0x10)) >> 16) as u16;
+            let gen = (link_sts & 0x0F) as u8;
+            let width = ((link_sts >> 4) & 0x3F) as u8;
+            if gen != 0 && width != 0 {
+                return Some((gen, width));
+            }
+            return None;
+        }
+        if next == cap_ptr {
+            break;
+        }
+        cap_ptr = next;
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -418,49 +624,171 @@ pub fn probe_network_hardware() -> NetHardwareSnapshot {
         has_bluetooth_pci: false,
     };
 
-    for d in &devs {
-        if snap.has_ethernet && snap.ethernet_link_known {
-            // Already have a NIC with a real link reading; still scan for Wi-Fi below.
+    if let Some(active) = crate::net::snapshot() {
+        snap.has_ethernet = true;
+        snap.ethernet_name = active.driver_name;
+        snap.ethernet_up = active.link_up;
+        snap.ethernet_speed_mbps = if active.link_up { active.speed_mbps } else { 0 };
+        snap.ethernet_mac = active.mac;
+        snap.ethernet_link_known = true;
+        if active.link_up {
+            // Fast path: active NIC is online; still scan for Wi-Fi / BT below.
         }
-        if !snap.ethernet_link_known && legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id) && d.bar0_phys != 0 {
-            unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
-            if let Some(mmio) = unsafe { crate::mem::map_mmio_pages(d.bar0_phys, 32) } {
-                unsafe { legacy_drv_e1000::enable_e1000_link(mmio) };
-                let i = unsafe { legacy_drv_e1000::probe_e1000_mmio(mmio) };
-                snap.has_ethernet = true;
-                snap.ethernet_name = "Intel 82540EM/82545EM Gigabit Ethernet";
-                snap.ethernet_up = i.link_up;
-                snap.ethernet_speed_mbps = if i.link_up { i.speed_mbps } else { 0 };
-                snap.ethernet_mac = i.mac;
-                snap.ethernet_link_known = true;
-            }
-        } else if !snap.ethernet_link_known && legacy_drv_e1000e::drv_e1000e_match(d.vendor_id, d.device_id) && d.bar0_phys != 0 {
-            unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
-            if let Some(mmio) = unsafe { crate::mem::map_mmio_pages(d.bar0_phys, 32) } {
-                unsafe { legacy_drv_e1000e::set_link_up(mmio) };
-                let i = unsafe { legacy_drv_e1000e::probe_e1000e_mmio(mmio) };
-                snap.has_ethernet = true;
-                snap.ethernet_name = legacy_drv_e1000e::device_name(d.device_id).unwrap_or("Intel Gigabit Ethernet");
-                snap.ethernet_up = i.link_up;
-                snap.ethernet_speed_mbps = if i.link_up { i.speed_mbps } else { 0 };
-                snap.ethernet_mac = i.mac;
-                snap.ethernet_link_known = true;
-            }
-        } else if !snap.ethernet_link_known && legacy_drv_rtl8169::drv_rtl8169_match(d.vendor_id, d.device_id) {
-            // RTL8169 family exposes registers in BAR2 (MMIO) on PCIe parts, BAR0 (I/O) on older PCI.
-            let bar = unsafe { pci_read_bar64(d.bus, d.dev, d.func, 0x18) };
-            let bar = if bar != 0 { bar } else { d.bar0_phys };
+    } else if let Some((info, _phy)) = crate::rtlnic::device_info() {
+        snap.has_ethernet = true;
+        snap.ethernet_name = info.family;
+        snap.ethernet_up = info.link_up;
+        snap.ethernet_speed_mbps = if info.link_up { info.speed_mbps } else { 0 };
+        snap.ethernet_mac = info.mac;
+        snap.ethernet_link_known = true;
+    }
+
+    let apply_eth_probe = |snap: &mut NetHardwareSnapshot, name: &'static str, up: bool, spd: u16, mac: [u8; 6]| {
+        if !snap.ethernet_link_known || (up && !snap.ethernet_up) {
+            snap.has_ethernet = true;
+            snap.ethernet_name = name;
+            snap.ethernet_up = up;
+            snap.ethernet_speed_mbps = if up { spd } else { 0 };
+            snap.ethernet_mac = mac;
+            snap.ethernet_link_known = true;
+        }
+    };
+
+    for d in &devs {
+        if !snap.ethernet_up && legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id) {
+            let bar = if d.bar0_phys != 0 {
+                d.bar0_phys
+            } else {
+                unsafe { pci_find_mmio_bar(d.bus, d.dev, d.func) }
+            };
             if bar != 0 {
-                unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
-                if let Some(mmio) = unsafe { crate::mem::map_mmio_pages(bar, 1) } {
-                    let i = unsafe { legacy_drv_rtl8169::probe_rtl8169_mmio(mmio, d.device_id) };
-                    snap.has_ethernet = true;
-                    snap.ethernet_name = i.family;
-                    snap.ethernet_up = i.link_up;
-                    snap.ethernet_speed_mbps = if i.link_up { i.speed_mbps } else { 0 };
-                    snap.ethernet_mac = i.mac;
-                    snap.ethernet_link_known = true;
+                unsafe {
+                    pci_ensure_d0(d.bus, d.dev, d.func);
+                    pci_enable_mmio_busmaster(d.bus, d.dev, d.func);
                 }
+                if let Some(mmio) = unsafe { crate::mem::map_mmio_pages(bar, 32) } {
+                    unsafe { legacy_drv_e1000::enable_e1000_link(mmio) };
+                    let i = unsafe { legacy_drv_e1000::probe_e1000_mmio(mmio) };
+                    apply_eth_probe(&mut snap, legacy_drv_e1000::device_name(d.device_id), i.link_up, i.speed_mbps, i.mac);
+                }
+            }
+        } else if !snap.ethernet_up && legacy_drv_e1000e::drv_e1000e_match(d.vendor_id, d.device_id) {
+            let bar = if d.bar0_phys != 0 {
+                d.bar0_phys
+            } else {
+                unsafe { pci_find_mmio_bar(d.bus, d.dev, d.func) }
+            };
+            if bar != 0 {
+                unsafe {
+                    pci_ensure_d0(d.bus, d.dev, d.func);
+                    pci_enable_mmio_busmaster(d.bus, d.dev, d.func);
+                }
+                if let Some(mmio) = unsafe { crate::mem::map_mmio_pages(bar, 32) } {
+                    unsafe {
+                        legacy_drv_e1000e::set_link_up(mmio);
+                        let _ = legacy_drv_e1000e::ensure_phy_link(mmio);
+                    }
+                    let mut i = unsafe { legacy_drv_e1000e::probe_e1000e_mmio(mmio) };
+                    if !i.link_up && unsafe { legacy_drv_e1000e::mdic_phy_link_up(mmio) } {
+                        i.link_up = true;
+                        if i.speed_mbps == 0 {
+                            i.speed_mbps = 1000;
+                        }
+                    }
+                    apply_eth_probe(
+                        &mut snap,
+                        legacy_drv_e1000e::device_name(d.device_id).unwrap_or("Intel Gigabit Ethernet"),
+                        i.link_up,
+                        i.speed_mbps,
+                        i.mac,
+                    );
+                }
+            }
+        } else if !snap.ethernet_up && legacy_drv_rtl8169::drv_rtl8169_match(d.vendor_id, d.device_id) {
+            let bar = unsafe { crate::rtlnic::resolve_rtl_mmio_bar(d) };
+            if bar != 0 {
+                unsafe {
+                    pci_ensure_d0(d.bus, d.dev, d.func);
+                    pci_enable_all_busmaster(d.bus, d.dev, d.func);
+                }
+                if let Some(mmio) = unsafe { crate::mem::map_mmio_pages(bar, 2) } {
+                    let i = unsafe { legacy_drv_rtl8169::probe_rtl8169_mmio(mmio, d.device_id) };
+                    let mut link_up = i.link_up;
+                    let mut speed = i.speed_mbps;
+                    if !link_up {
+                        let phy = unsafe { legacy_drv_rtl8169::probe_rtl8169_phy_for_device(mmio, d.device_id) };
+                        if phy.mdio_ok && (phy.bmsr & legacy_drv_rtl8169::BMSR_LSTATUS) != 0 {
+                            let (_, _, spd) = legacy_drv_rtl8169::decode_mii_link(&phy);
+                            link_up = true;
+                            if speed == 0 {
+                                speed = spd;
+                            }
+                        }
+                    }
+                    apply_eth_probe(&mut snap, i.family, link_up, speed, i.mac);
+                }
+            }
+        } else if !snap.ethernet_up && legacy_drv_pcnet::drv_pcnet_match(d.vendor_id, d.device_id) {
+            let io_base = unsafe { pci_find_io_bar(d.bus, d.dev, d.func) };
+            if io_base != 0 {
+                unsafe {
+                    pci_ensure_d0(d.bus, d.dev, d.func);
+                    pci_enable_io_busmaster(d.bus, d.dev, d.func);
+                }
+                let mut mac = [0u8; 6];
+                for (idx, b) in mac.iter_mut().enumerate() {
+                    *b = unsafe { Port::<u8>::new(io_base + idx as u16).read() };
+                }
+                let up = unsafe {
+                    Port::<u32>::new(io_base + legacy_drv_pcnet::PORT_RDP32).write(0);
+                    let mut m_up = None;
+                    for phy in [30u32, 0u32] {
+                        Port::<u32>::new(io_base + legacy_drv_pcnet::PORT_RAP32)
+                            .write(legacy_drv_pcnet::BCR_MII_ADDR);
+                        Port::<u32>::new(io_base + legacy_drv_pcnet::PORT_BDP32).write((phy << 5) | 1);
+                        Port::<u32>::new(io_base + legacy_drv_pcnet::PORT_RAP32)
+                            .write(legacy_drv_pcnet::BCR_MII_DATA);
+                        let _ = Port::<u32>::new(io_base + legacy_drv_pcnet::PORT_BDP32).read();
+                        let bmsr = Port::<u32>::new(io_base + legacy_drv_pcnet::PORT_BDP32).read();
+                        if bmsr != 0 && bmsr != 0xFFFF {
+                            m_up = Some((bmsr & (1 << 2)) != 0);
+                            break;
+                        }
+                    }
+                    m_up.unwrap_or_else(|| {
+                        Port::<u32>::new(io_base + legacy_drv_pcnet::PORT_RAP32)
+                            .write(legacy_drv_pcnet::BCR_LNKST);
+                        (Port::<u32>::new(io_base + legacy_drv_pcnet::PORT_BDP32).read() & 0x8000) == 0
+                    })
+                };
+                apply_eth_probe(&mut snap, "AMD PCnet-FAST III (Am79C973)", up, 100, mac);
+            }
+        } else if !snap.ethernet_up
+            && legacy_drv_virtio::drv_virtio_match(d.vendor_id, d.device_id)
+            && matches!(
+                legacy_drv_virtio::classify_virtio_device(d.device_id),
+                legacy_drv_virtio::VirtioDeviceKind::Network
+            )
+        {
+            let io_base = unsafe { pci_find_io_bar(d.bus, d.dev, d.func) };
+            if io_base != 0 {
+                unsafe {
+                    pci_ensure_d0(d.bus, d.dev, d.func);
+                    pci_enable_io_busmaster(d.bus, d.dev, d.func);
+                }
+                let feat = unsafe { Port::<u32>::new(io_base + legacy_drv_virtio::VIRTIO_REG_DEV_FEATURES).read() };
+                let mut mac = [0u8; 6];
+                if (feat & legacy_drv_virtio::VIRTIO_NET_F_MAC) != 0 {
+                    for (idx, b) in mac.iter_mut().enumerate() {
+                        *b = unsafe { Port::<u8>::new(io_base + legacy_drv_virtio::VIRTIO_NET_MAC0 + idx as u16).read() };
+                    }
+                }
+                let up = if (feat & legacy_drv_virtio::VIRTIO_NET_F_STATUS) != 0 {
+                    (unsafe { Port::<u16>::new(io_base + legacy_drv_virtio::VIRTIO_NET_STATUS).read() } & 1) != 0
+                } else {
+                    true
+                };
+                apply_eth_probe(&mut snap, "VirtIO PCI Network Adapter", up, 1000, mac);
             }
         } else if legacy_drv_wifi::drv_wifi_match(d.class_code, d.subclass) {
             let a = legacy_drv_wifi::identify(d.vendor_id, d.device_id);
@@ -468,7 +796,6 @@ pub fn probe_network_hardware() -> NetHardwareSnapshot {
             snap.wifi_name = a.family;
             snap.wifi_status = legacy_drv_wifi::status_text(&a);
         } else if d.class_code == 0x02 && d.subclass == 0x00 && !snap.has_ethernet {
-            // An Ethernet controller we have no driver for: report it, but do not invent link state.
             snap.has_ethernet = true;
             snap.ethernet_name = d.description;
         }
@@ -478,12 +805,24 @@ pub fn probe_network_hardware() -> NetHardwareSnapshot {
 
 /// Reads ACPI Embedded Controller (`0x66`) & hypervisor status for honest power reporting.
 pub fn probe_battery_ec() -> legacy_drv_acpi_ec::PowerHardwareStatus {
-    let cpu = detect_cpu();
+    let cpu = cpu_info();
     let raw_ec = unsafe { Port::<u8>::new(legacy_drv_acpi_ec::EC_PORT_CMD_STS).read() };
     legacy_drv_acpi_ec::probe_power_hardware(raw_ec, cpu.is_hypervisor)
 }
 
+static PCI_CACHE: spin::Once<Vec<PciFunction>> = spin::Once::new();
+
+/// Returns the cached PCI bus enumeration so interactive apps do not pay 8,192+ port exits per call.
 pub unsafe fn scan_pci() -> Vec<PciFunction> {
+    PCI_CACHE.call_once(|| scan_pci_raw()).clone()
+}
+
+/// Performs an uncached full PCI bus scan (256 buses x 32 slots).
+pub unsafe fn rescan_pci() -> Vec<PciFunction> {
+    scan_pci_raw()
+}
+
+unsafe fn scan_pci_raw() -> Vec<PciFunction> {
     let mut out = Vec::new();
     for bus in 0..=255u8 {
         for dev in 0..32u8 {
@@ -541,10 +880,21 @@ fn describe_pci(vendor: u16, device: u16, revision: u8, class: u8, sub: u8, prog
         return "NVIDIA GeForce / RTX GPU (GOP)";
     }
     if legacy_drv_e1000::drv_e1000_match(vendor, device) {
-        return "Intel 82540EM Gigabit Ethernet (e1000)";
+        return legacy_drv_e1000::device_name(device);
+    }
+    if vendor == VENDOR_INTEL {
+        if let Some(name) = legacy_drv_e1000e::device_name(device) {
+            return name;
+        }
+    }
+    if legacy_drv_rtl8169::drv_rtl8169_match(vendor, device) {
+        return legacy_drv_rtl8169::family_for_device(device);
+    }
+    if legacy_drv_pcnet::drv_pcnet_match(vendor, device) {
+        return "AMD PCnet-FAST III Ethernet (Am79C973)";
     }
     if legacy_drv_vbox::drv_vbox_match(vendor, device) {
-        return "Oracle VirtualBox Guest / VMSVGA Device";
+        return legacy_drv_vbox::vbox_device_name(vendor, device);
     }
     if legacy_drv_virtio::drv_virtio_match(vendor, device) {
         return match legacy_drv_virtio::classify_virtio_device(device) {
@@ -571,7 +921,7 @@ fn describe_pci(vendor: u16, device: u16, revision: u8, class: u8, sub: u8, prog
         return "NVMe PCIe Storage Controller";
     }
     if legacy_drv_hdmi::drv_hdmi_audio_match(vendor, device) {
-        return "AMD Radeon HDMI/DP Audio Controller";
+        return legacy_drv_hdmi::hdmi_audio_name(device);
     }
     if legacy_drv_hda::drv_hda_match(class, sub) {
         return "HD Audio Controller (HDA)";
@@ -586,8 +936,12 @@ fn describe_pci(vendor: u16, device: u16, revision: u8, class: u8, sub: u8, prog
             legacy_drv_usb_legacy::UsbLegacyKind::EhciUsb2 => "USB 2.0 EHCI High-Speed Controller",
         };
     }
+    if vendor == VENDOR_AMD_HOST {
+        if let Some(r) = legacy_drv_amd_chipset::role(vendor, class, sub, prog_if) {
+            return legacy_drv_amd_chipset::role_label(r);
+        }
+    }
     match (vendor, class, sub) {
-        (VENDOR_AMD_HOST, 0x06, 0x00) => "AMD Zen Host Bridge",
         (_, 0x03, _) => "Display Controller (Generic GOP)",
         (_, 0x04, 0x01) => "ICH AC97 Audio Controller",
         (_, 0x02, 0x80) => "802.11 Wireless Network Adapter",
@@ -595,4 +949,186 @@ fn describe_pci(vendor: u16, device: u16, revision: u8, class: u8, sub: u8, prog
         (_, 0x0C, 0x03) => "Generic USB Host Controller",
         _ => "PCI/PCIe Device",
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct VboxHardwareSnapshot {
+    pub has_vmmdev: bool,
+    pub vmmdev_io_port: u16,
+    pub vmmdev_mmio: Option<legacy_drv_vbox::VmmDevMmioInfo>,
+    pub guest_info_rc: Option<i32>,
+    pub guest_info2_rc: Option<i32>,
+    pub host_time_ms: Option<u64>,
+    pub mouse_features: Option<u32>,
+    pub display_req: Option<(u32, u32, u32)>,
+    pub has_vmsvga: bool,
+    pub vmsvga_io_base: u16,
+    pub vmsvga_id: Option<u32>,
+    pub vmsvga_vram_mib: Option<u32>,
+    pub vmsvga_max_res: Option<(u32, u32)>,
+    pub has_vbe: bool,
+    pub vbe_id: Option<u16>,
+    pub vbe_vram_mib: Option<u32>,
+}
+
+unsafe fn submit_vmmdev_req<T: Copy>(io_port: u16, dma_phys: u64, dma_virt: *mut u8, req: T) -> Option<T> {
+    if io_port == 0 || dma_phys == 0 || dma_phys > (u32::MAX as u64) || core::mem::size_of::<T>() > 4096 {
+        return None;
+    }
+    core::ptr::write_bytes(dma_virt, 0, core::mem::size_of::<T>());
+    core::ptr::write_volatile(dma_virt as *mut T, req);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    Port::<u32>::new(io_port).write(dma_phys as u32);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    Some(core::ptr::read_volatile(dma_virt as *const T))
+}
+
+unsafe fn vmsvga_read_reg(io_base: u16, reg: u32) -> u32 {
+    Port::<u32>::new(io_base).write(reg);
+    Port::<u32>::new(io_base.saturating_add(1)).read()
+}
+
+/// Probes VirtualBox VMMDev (`80EE:CAFE`), Legacy VBE (`80EE:BEEF`), and VMSVGA II (`15AD:0405`) hardware.
+pub fn probe_vbox_guest() -> Option<VboxHardwareSnapshot> {
+    let devs = unsafe { scan_pci() };
+    let mut has_any = false;
+    let mut snap = VboxHardwareSnapshot {
+        has_vmmdev: false,
+        vmmdev_io_port: 0,
+        vmmdev_mmio: None,
+        guest_info_rc: None,
+        guest_info2_rc: None,
+        host_time_ms: None,
+        mouse_features: None,
+        display_req: None,
+        has_vmsvga: false,
+        vmsvga_io_base: 0,
+        vmsvga_id: None,
+        vmsvga_vram_mib: None,
+        vmsvga_max_res: None,
+        has_vbe: false,
+        vbe_id: None,
+        vbe_vram_mib: None,
+    };
+
+    for d in &devs {
+        if d.vendor_id == VENDOR_VIRTUALBOX && d.device_id == legacy_drv_vbox::PCI_DEV_VBOX_GUEST {
+            has_any = true;
+            snap.has_vmmdev = true;
+            unsafe {
+                pci_enable_io_busmaster(d.bus, d.dev, d.func);
+                pci_enable_mmio_busmaster(d.bus, d.dev, d.func);
+            }
+            let io_port = unsafe { pci_read_io_bar(d.bus, d.dev, d.func, 0x10) };
+            let bar1_mmio = unsafe { pci_read_bar64(d.bus, d.dev, d.func, 0x14) };
+            snap.vmmdev_io_port = io_port;
+            if bar1_mmio != 0 {
+                if let Some(mmio) = unsafe { crate::mem::map_mmio_pages(bar1_mmio, 1) } {
+                    snap.vmmdev_mmio = Some(unsafe { legacy_drv_vbox::probe_vmmdev_mmio(mmio) });
+                }
+            }
+            if io_port != 0 {
+                if let Some((dma_phys, dma_virt)) = crate::mem::alloc_dma_page() {
+                    unsafe {
+                        if let Some(r) = submit_vmmdev_req(
+                            io_port,
+                            dma_phys,
+                            dma_virt,
+                            legacy_drv_vbox::VmmDevReqReportGuestInfo::new(legacy_drv_vbox::VMMDEV_OSTYPE_FREEBSD64),
+                        ) {
+                            snap.guest_info_rc = Some(r.header.rc);
+                        }
+                        if let Some(r2) = submit_vmmdev_req(
+                            io_port,
+                            dma_phys,
+                            dma_virt,
+                            legacy_drv_vbox::VmmDevReqReportGuestInfo2::new(0, 2, 0, b"LegacyOS 0.2.0-kernel"),
+                        ) {
+                            snap.guest_info2_rc = Some(r2.header.rc);
+                        }
+                        if let Some(rt) = submit_vmmdev_req(
+                            io_port,
+                            dma_phys,
+                            dma_virt,
+                            legacy_drv_vbox::VmmDevReqGetHostTime::new(),
+                        ) {
+                            if rt.header.rc >= 0 {
+                                snap.host_time_ms = Some(rt.time_ms);
+                            }
+                        }
+                        if let Some(rm) = submit_vmmdev_req(
+                            io_port,
+                            dma_phys,
+                            dma_virt,
+                            legacy_drv_vbox::VmmDevReqMouseStatus::get(),
+                        ) {
+                            if rm.header.rc >= 0 {
+                                snap.mouse_features = Some(rm.mouse_features);
+                            }
+                        }
+                        if let Some(rd) = submit_vmmdev_req(
+                            io_port,
+                            dma_phys,
+                            dma_virt,
+                            legacy_drv_vbox::VmmDevReqDisplayChange2::new(0, 0),
+                        ) {
+                            if rd.header.rc >= 0 && rd.xres > 0 && rd.yres > 0 {
+                                snap.display_req = Some((rd.xres, rd.yres, rd.bpp));
+                            }
+                        }
+                    }
+                    crate::mem::free_dma_page(dma_phys);
+                }
+            }
+        } else if d.vendor_id == VENDOR_VMWARE && d.device_id == legacy_drv_vbox::PCI_DEV_VMSVGA {
+            has_any = true;
+            snap.has_vmsvga = true;
+            unsafe { pci_enable_io_busmaster(d.bus, d.dev, d.func) };
+            let io_base = unsafe { pci_read_io_bar(d.bus, d.dev, d.func, 0x10) };
+            snap.vmsvga_io_base = io_base;
+            if io_base != 0 {
+                unsafe {
+                    Port::<u32>::new(io_base).write(legacy_drv_vbox::SVGA_REG_ID);
+                    Port::<u32>::new(io_base.saturating_add(1)).write(0x9000_0002);
+                    let id = Port::<u32>::new(io_base.saturating_add(1)).read();
+                    if legacy_drv_vbox::svga_id_supported(id) {
+                        snap.vmsvga_id = Some(id);
+                        let vram = vmsvga_read_reg(io_base, legacy_drv_vbox::SVGA_REG_VRAM_SIZE);
+                        let mw = vmsvga_read_reg(io_base, legacy_drv_vbox::SVGA_REG_MAX_WIDTH);
+                        let mh = vmsvga_read_reg(io_base, legacy_drv_vbox::SVGA_REG_MAX_HEIGHT);
+                        if vram > 0 && vram != 0xFFFF_FFFF {
+                            snap.vmsvga_vram_mib = Some(vram / (1024 * 1024));
+                        }
+                        if mw > 0 && mh > 0 && mw < 32768 && mh < 32768 {
+                            snap.vmsvga_max_res = Some((mw, mh));
+                        }
+                    }
+                }
+            }
+        } else if d.vendor_id == VENDOR_VIRTUALBOX && d.device_id == legacy_drv_vbox::PCI_DEV_VBOX_GFX {
+            has_any = true;
+            snap.has_vbe = true;
+        }
+    }
+
+    if snap.has_vbe || snap.has_vmmdev {
+        unsafe {
+            let mut idx = Port::<u16>::new(legacy_drv_vbox::VBE_DISPI_IOPORT_INDEX);
+            let mut dat = Port::<u16>::new(legacy_drv_vbox::VBE_DISPI_IOPORT_DATA);
+            idx.write(legacy_drv_vbox::VBE_DISPI_INDEX_ID);
+            let id = dat.read();
+            if (0xB0C0..=0xB0C6).contains(&id) {
+                snap.has_vbe = true;
+                snap.vbe_id = Some(id);
+                idx.write(legacy_drv_vbox::VBE_DISPI_INDEX_VRAM_SIZE_64K);
+                let vram64k = dat.read();
+                let mib = legacy_drv_vbox::decode_vbe_vram_mib(vram64k);
+                if mib > 0 {
+                    snap.vbe_vram_mib = Some(mib);
+                }
+            }
+        }
+    }
+
+    if has_any { Some(snap) } else { None }
 }

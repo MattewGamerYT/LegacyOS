@@ -6,16 +6,18 @@ use legacy_abi::parse_rpkg;
 use legacy_drv_ata::{ATA_PRIMARY_IO, ATA_SECONDARY_IO};
 use legacy_lib_archive::{crc32_ieee, ustar_header_checksum};
 use legacy_lib_auth::{parse_passwd, serialize_passwd, upsert_shadow_entry, SessionContext, UserRecord, UserRole};
-use legacy_lib_cfg::{get_kv_value, parse_download_repo_xml, parse_kv_config, set_kv_value};
-use legacy_lib_net::build_arp_request;
+use legacy_lib_cfg::{get_kv_value, parse_kv_config, set_kv_value};
 use x86_64::instructions::port::Port;
 
 use crate::acpi::system_poweroff;
-use crate::arch::{pop_key_event, reboot_8042, KERNEL_TICKS, KEY_DOWN, KEY_ESC, KEY_UP};
+use crate::arch::{
+    drain_input_buffers, is_raw_key_mode, pop_key_event, reboot_8042, set_raw_key_mode, KERNEL_TICKS,
+    KEY_DOWN, KEY_ESC, KEY_UP,
+};
 use crate::fb_console;
 use crate::gfx;
 use crate::hal::{
-    detect_cpu, detect_hardware_profile, pci_enable_mmio_busmaster, scan_pci, HardwareProfile,
+    detect_hardware_profile, pci_enable_mmio_busmaster, scan_pci, HardwareProfile,
 };
 use crate::mem::{alloc_dma_page, free_dma_page, map_mmio_pages, MEMORY_SUMMARY};
 use crate::sys_state::{MountEntry, SYS_STATE};
@@ -68,11 +70,11 @@ const ALL_BUILTINS: &[(&str, &str, &str)] = &[
     ("geom", "Disks & LegacyFS", "geom [disk|part] list — enumerate real PCI storage & AHCI ports"),
     ("zpool", "Disks & LegacyFS", "zpool — report ZFS pool implementation status"),
     ("zfs", "Disks & LegacyFS", "zfs — report ZFS dataset implementation status"),
-    ("ifconfig", "Networking", "ifconfig — inspect e1000 NIC MAC, link, and loop0"),
-    ("route", "Networking", "route — report IPv4 routing table implementation status"),
-    ("netstat", "Networking", "netstat [-i] — show live e1000 MMIO TX/RX counters"),
+    ("ifconfig", "Networking", "ifconfig [dhcp|<ip>] — configure e1000/RTL8111/PCnet/VirtIO NIC & IPv4"),
+    ("route", "Networking", "route — show active IPv4 routes and ARP neighbor cache"),
+    ("netstat", "Networking", "netstat [-i] — show live NIC TX/RX counters & hardware link state"),
     ("sockstat", "Networking", "sockstat — report TCP/UDP socket layer status"),
-    ("ping", "Networking", "ping [-c n] <host> — transmit Layer-2 ARP probe via e1000 & measure RTT"),
+    ("ping", "Networking", "ping [-c n] <host> — send real ICMP Echo requests via IPv4/ARP/DNS"),
     ("traceroute", "Networking", "traceroute — report ICMP/IPv4 traceroute implementation status"),
     ("hostname", "Networking", "hostname [name] — show or update /etc/rc.conf hostname"),
     ("ssh", "Networking", "ssh — report OpenSSH/TLS implementation status"),
@@ -112,7 +114,8 @@ const ALL_BUILTINS: &[(&str, &str, &str)] = &[
     ("kldstat", "Kernel", "kldstat — list loaded .kl kernel dynamic libraries"),
     ("exec", "Kernel", "exec <path.ex> — natively execute LXEX binary in ring0"),
     ("clear", "Terminal", "clear — clear the vt0 framebuffer console"),
-    ("date", "System", "date — display current UTC time from CMOS RTC"),
+    ("date", "System", "date [utc|sync] — display local/UTC CMOS RTC time or sync via SNTP"),
+    ("install", "System", "install — interactive BSD-style installer (keymap, timezone, clock, user, MBR + LegacyFS)"),
     ("uptime", "System", "uptime — display system uptime from PIT 100Hz timer"),
     ("head", "Files & text", "head <path> [n] — display first lines of a text file"),
     ("stat", "Files & text", "stat <path> — display LegacyFS inode, size, CRC32, mode, owner, flags"),
@@ -124,6 +127,13 @@ const ALL_BUILTINS: &[(&str, &str, &str)] = &[
     ("nic", "Networking", "nic [arp <a.b.c.d>] — start the RTL8168/8111 packet driver, optionally send an ARP request and wait for the reply"),
     ("stopde", "Graphics", "stopde — close the running Desktop Environment and return to the CLI (run it from the desktop Terminal)"),
     ("ui", "Graphics", "ui | desktop — launch interactive framebuffer Graphical Customizer"),
+    ("sync", "Disks & LegacyFS", "sync — flush modified LegacyFS files to persistent disk"),
+    ("py", "Toolchains", "py <script.py> — run Python 3 subset script via in-kernel libpy interpreter"),
+    ("cc", "Toolchains", "cc <prog.c> [out.ex] — compile C source to native x86_64 LXEX binary"),
+    ("cppc", "Toolchains", "cppc <prog.cpp> [out.ex] — compile C++ source to native x86_64 LXEX binary"),
+    ("rustc", "Toolchains", "rustc <prog.rs> [out.ex] — compile Rust source to native x86_64 LXEX binary"),
+    ("asm", "Toolchains", "asm <prog.asm> [out.ex] — assemble Intel x86_64 ASM to native LXEX binary"),
+    ("lc", "Toolchains", "lc <prog.leg> [out.ex] — compile Leg source to native x86_64 LXEX binary"),
 ];
 
 pub fn current_hostname_str() -> String {
@@ -135,16 +145,18 @@ pub fn current_hostname_str() -> String {
 }
 
 pub fn fetchy_cmd(tsc_mhz: u32, hw_profile: HardwareProfile, session: &SessionContext) {
-    let cpu = detect_cpu();
+    let cpu = crate::hal::cpu_info();
     let mem = *MEMORY_SUMMARY.lock();
     let pci = unsafe { scan_pci() };
-    let platform = detect_hardware_profile(&cpu, &pci);
+    let platform = detect_hardware_profile(cpu, &pci);
+    let detail = crate::hal::detect_detailed_components(cpu, &pci);
     let vk = gfx::probe_vulkan_runtime();
     let net_hw = crate::hal::probe_network_hardware();
     let geom = gfx::geometry();
     let ticks = KERNEL_TICKS.load(Ordering::Relaxed);
     let secs = ticks / 100;
     let host = current_hostname_str();
+    let root_dev = crate::persist::mounted_root_device();
     let vfs = VFS.lock();
     let pkgs = vfs.packages().len();
     let kls = vfs.loaded_kls().len();
@@ -156,7 +168,7 @@ pub fn fetchy_cmd(tsc_mhz: u32, hw_profile: HardwareProfile, session: &SessionCo
         None => String::from("headless"),
     };
     let net_str = if net_hw.has_ethernet && net_hw.ethernet_up {
-        format!("Ethernet UP ({} Mbps)", net_hw.ethernet_speed_mbps)
+        format!("Ethernet UP ({} Mbps) [{}]", net_hw.ethernet_speed_mbps, net_hw.ethernet_name)
     } else if net_hw.has_wifi_hw {
         format!("Wi-Fi PCI detected ({}; driver NOT IMPLEMENTED)", net_hw.wifi_name)
     } else {
@@ -168,11 +180,12 @@ pub fn fetchy_cmd(tsc_mhz: u32, hw_profile: HardwareProfile, session: &SessionCo
     crate::kprintln!("   /\\____/\\    {}@{}", session.username, host);
     crate::kprintln!("  /  o  o  \\   ----------------------------------------");
     crate::kprintln!(" ( ==  ^  == ) OS:       LegacyOS/amd64 v0.2.0-kernel (MIT)");
-    crate::kprintln!("  )  L E G  (  Profile:  {:?} -> {}", hw_profile, platform.profile_name);
-    crate::kprintln!(" (   A C Y   ) Kernel:   x86_64 Native Rust (Limine v8)");
-    crate::kprintln!("  \\   O S   /  CPU:      {} ({}c @ ~{} MHz)", cpu.brand, cpu.logical_cores, tsc_mhz);
-    crate::kprintln!("   \\_______/   Display:  {} | {}", res, vk.device_name);
-    crate::kprintln!("               FS:       LegacyFS (LGFS, 4K blocks) | {} entries", files);
+    crate::kprintln!("  )  L E G  (  Platform: {} ({:?})", detail.environment, hw_profile);
+    crate::kprintln!(" (   A C Y   ) Profile:  {}", platform.profile_name);
+    crate::kprintln!("  \\   O S   /  Kernel:   x86_64 Native Rust (Limine v8)");
+    crate::kprintln!("   \\_______/   CPU:      {} ({}c @ ~{} MHz)", cpu.brand, cpu.logical_cores, tsc_mhz);
+    crate::kprintln!("               GPU/Disp: {} | {} | {}", detail.gpu_name, res, vk.device_name);
+    crate::kprintln!("               FS/Disk:  LegacyFS on {} (4K blocks) | {} entries", root_dev, files);
     crate::kprintln!("               Audio:    {} ({}%)", crate::arch::detected_audio_hardware_label(), crate::arch::get_audio_volume());
     crate::kprintln!("               Network:  {}", net_str);
     crate::kprintln!("               Memory:   {} MiB usable | {} MiB heap | {} 4K free", usable_mib, heap_mib, mem.free_frames);
@@ -334,6 +347,11 @@ pub fn less_cmd(path: Option<&str>) {
         return;
     }
 
+    let was_raw = is_raw_key_mode();
+    set_raw_key_mode(false);
+    drain_input_buffers();
+    fb_console::mark_tui_framebuffer_used();
+
     let mut offset = 0usize;
     loop {
         fb_console::clear_screen();
@@ -369,6 +387,10 @@ pub fn less_cmd(path: Option<&str>) {
             _ => {}
         }
     }
+
+    set_raw_key_mode(was_raw);
+    drain_input_buffers();
+    fb_console::restore_console_view();
 }
 
 pub fn tar_cmd(args: &[String], has_root: bool) {
@@ -599,6 +621,9 @@ pub fn pw_cmd(args: &[String], has_root: bool) {
             let new_sh = upsert_shadow_entry(&sh, uname, 0x1234_5678 ^ (uid as u64), uname);
             vfs.write("/etc/passwd", serialize_passwd(&users).into_bytes());
             vfs.write("/etc/shadow", new_sh.into_bytes());
+            vfs.ensure_user_home_dirs_locked(uname);
+            drop(vfs);
+            let _ = crate::persist::sync_vfs();
             crate::kprintln!("[pw] Added user '{}' (uid={}, default password=username)", uname, uid);
         }
         "userdel" => {
@@ -619,6 +644,8 @@ pub fn pw_cmd(args: &[String], has_root: bool) {
                 crate::kprintln!("pw: user '{}' not found", uname);
             } else {
                 vfs.write("/etc/passwd", serialize_passwd(&users).into_bytes());
+                drop(vfs);
+                let _ = crate::persist::sync_vfs();
                 crate::kprintln!("[pw] Removed user '{}'", uname);
             }
         }
@@ -647,6 +674,8 @@ pub fn pw_cmd(args: &[String], has_root: bool) {
                 }
             }
             vfs.write("/etc/group", out.into_bytes());
+            drop(vfs);
+            let _ = crate::persist::sync_vfs();
             crate::kprintln!("[pw] Added '{}' to group '{}'", member, grp);
         }
         _ => crate::kprintln!("Usage: pw [usershow [u]|useradd <u>|userdel <u>|groupmod <g> -m <u>]"),
@@ -666,7 +695,9 @@ pub fn chmod_cmd(args: &[String], has_root: bool) {
         crate::kprintln!("chmod: invalid octal mode '{}'", mode_str);
         return;
     };
-    if VFS.lock().chmod(path, mode) {
+    let ok = VFS.lock().chmod(path, mode);
+    if ok {
+        let _ = crate::persist::sync_vfs();
         crate::kprintln!("[OK] chmod {:04o} {}", mode, path);
     } else {
         crate::kprintln!("chmod: {}: not found", path);
@@ -686,7 +717,9 @@ pub fn chown_cmd(args: &[String], has_root: bool) {
         Some((o, g)) => (o, Some(g)),
         None => (spec.as_str(), None),
     };
-    if VFS.lock().chown(path, owner, group) {
+    let ok = VFS.lock().chown(path, owner, group);
+    if ok {
+        let _ = crate::persist::sync_vfs();
         crate::kprintln!("[OK] chown {} {}", spec, path);
     } else {
         crate::kprintln!("chown: {}: not found", path);
@@ -709,7 +742,9 @@ pub fn chflags_cmd(args: &[String], has_root: bool) {
         "nodump" => 0x0001,
         _ => 0x0004,
     };
-    if VFS.lock().chflags(path, flg) {
+    let ok = VFS.lock().chflags(path, flg);
+    if ok {
+        let _ = crate::persist::sync_vfs();
         crate::kprintln!("[OK] chflags {} ({:#x}) {}", flag_s, flg, path);
     } else {
         crate::kprintln!("chflags: {}: not found", path);
@@ -1041,11 +1076,63 @@ pub fn zfs_cmd(_args: &[String], _has_root: bool) {
 pub fn net_cmds(op: &str, args: &[String], tsc_mhz: u32) {
     match op {
         "route" => {
-            crate::kprintln!("route: kernel IPv4 routing table stack NOT IMPLEMENTED (use 'ifconfig' or 'netcheck').");
+            if let Some(s) = crate::net::snapshot() {
+                crate::kprintln!("Routing tables (Internet):");
+                crate::kprintln!("Destination        Gateway            Flags   Netif");
+                if s.ip != [0; 4] {
+                    if s.gateway != [0; 4] {
+                        crate::kprintln!(
+                            "default            {:<18} UGS     {}",
+                            crate::net::format_ipv4(s.gateway),
+                            s.ifname
+                        );
+                    }
+                    let net_addr = [
+                        s.ip[0] & s.mask[0],
+                        s.ip[1] & s.mask[1],
+                        s.ip[2] & s.mask[2],
+                        s.ip[3] & s.mask[3],
+                    ];
+                    crate::kprintln!(
+                        "{:<18} link#1             U       {}",
+                        crate::net::format_ipv4(net_addr),
+                        s.ifname
+                    );
+                }
+                crate::kprintln!("127.0.0.1          link#0             UH      lo0");
+                let arps = crate::net::arp_entries();
+                if !arps.is_empty() {
+                    crate::kprintln!("ARP neighbors:");
+                    for (ip, mac) in arps {
+                        crate::kprintln!(
+                            "  {:<16} -> {}",
+                            crate::net::format_ipv4(ip),
+                            crate::net::format_mac(mac)
+                        );
+                    }
+                }
+            } else {
+                crate::kprintln!("route: no active interface yet (run 'ifconfig dhcp' or 'netcheck').");
+            }
         }
         "netstat" => {
             let devs = unsafe { scan_pci() };
             let mut found = false;
+            if let Some(s) = crate::net::snapshot() {
+                found = true;
+                crate::kprintln!(
+                    "{}: {} link={} speed={}Mbps duplex={} mac={} inet={} tx={} rx={}",
+                    s.ifname,
+                    s.driver_name,
+                    if s.link_up { "UP" } else { "DOWN" },
+                    s.speed_mbps,
+                    if s.full_duplex { "full" } else { "half" },
+                    crate::net::format_mac(s.mac),
+                    crate::net::format_ipv4(s.ip),
+                    s.tx_frames,
+                    s.rx_frames
+                );
+            }
             for d in devs {
                 if legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id) && d.bar0_phys != 0 {
                     unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
@@ -1053,51 +1140,121 @@ pub fn net_cmds(op: &str, args: &[String], tsc_mhz: u32) {
                         let info = unsafe { legacy_drv_e1000::probe_e1000_mmio(mmio) };
                         found = true;
                         crate::kprintln!(
-                            "em0: link={} speed={}Mbps mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} tx_pkts={} rx_pkts={}",
+                            "em0 [{}]: link={} speed={}Mbps mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} hw_tx={} hw_rx={}",
+                            legacy_drv_e1000::device_name(d.device_id),
                             if info.link_up { "UP" } else { "DOWN" },
                             info.speed_mbps,
                             info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5],
                             info.good_tx_packets, info.good_rx_packets
                         );
                     }
+                } else if legacy_drv_e1000e::drv_e1000e_match(d.vendor_id, d.device_id) && d.bar0_phys != 0 {
+                    unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
+                    if let Some(mmio) = unsafe { map_mmio_pages(d.bar0_phys, 32) } {
+                        let info = unsafe { legacy_drv_e1000e::probe_e1000e_mmio(mmio) };
+                        found = true;
+                        crate::kprintln!(
+                            "em0 (e1000e): link={} speed={}Mbps mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} hw_tx={} hw_rx={}",
+                            if info.link_up { "UP" } else { "DOWN" },
+                            info.speed_mbps,
+                            info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5],
+                            info.good_tx_packets, info.good_rx_packets
+                        );
+                    }
+                } else if !crate::rtlnic::is_active() && legacy_drv_rtl8169::drv_rtl8169_match(d.vendor_id, d.device_id) {
+                    let bar = unsafe { crate::rtlnic::resolve_rtl_mmio_bar(&d) };
+                    if bar != 0 {
+                        unsafe {
+                            crate::hal::pci_ensure_d0(d.bus, d.dev, d.func);
+                            crate::hal::pci_enable_all_busmaster(d.bus, d.dev, d.func);
+                        }
+                        if let Some(mmio) = unsafe { map_mmio_pages(bar, 1) } {
+                            let info = unsafe { legacy_drv_rtl8169::probe_rtl8169_mmio(mmio, d.device_id) };
+                            found = true;
+                            crate::kprintln!(
+                                "re0 ({}): link={} speed={}Mbps mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                                info.family,
+                                if info.link_up { "UP" } else { "DOWN" },
+                                info.speed_mbps,
+                                info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5]
+                            );
+                        }
+                    }
+                } else if legacy_drv_pcnet::drv_pcnet_match(d.vendor_id, d.device_id) {
+                    found = true;
+                    crate::kprintln!("pcn0: AMD PCnet-FAST III PCI {:04x}:{:04x}", d.vendor_id, d.device_id);
+                } else if legacy_drv_virtio::drv_virtio_match(d.vendor_id, d.device_id)
+                    && matches!(
+                        legacy_drv_virtio::classify_virtio_device(d.device_id),
+                        legacy_drv_virtio::VirtioDeviceKind::Network
+                    )
+                {
+                    found = true;
+                    crate::kprintln!("vtnet0: VirtIO PCI Network Adapter {:04x}:{:04x}", d.vendor_id, d.device_id);
                 }
             }
             if !found {
-                crate::kprintln!("netstat: no supported e1000 NIC active; TCP/UDP socket table NOT IMPLEMENTED.");
+                crate::kprintln!("netstat: no supported NIC detected.");
             }
         }
         "sockstat" => {
-            crate::kprintln!("sockstat: POSIX TCP/UDP socket stack NOT IMPLEMENTED.");
+            crate::kprintln!("sockstat: POSIX TCP/UDP socket table NOT IMPLEMENTED (kernel UDP/ICMP/DHCP/DNS active in net engine).");
         }
         "ping" => {
-            let target = args.iter().find(|a| !a.starts_with('-') && a.parse::<u32>().is_err()).map(|s| s.as_str()).unwrap_or("10.0.2.2");
-            let devs = unsafe { scan_pci() };
-            let mut sent = false;
-            for d in devs {
-                if legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id) && d.bar0_phys != 0 {
-                    unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
-                    if let Some(mmio) = unsafe { map_mmio_pages(d.bar0_phys, 24) } {
-                        let info = unsafe { legacy_drv_e1000::probe_e1000_mmio(mmio) };
-                        if let Some((dma_phys, dma_virt)) = alloc_dma_page() {
-                            let mut pkt = [0u8; 64];
-                            let flen = build_arp_request(&mut pkt, info.mac, [10, 0, 2, 15], [10, 0, 2, 2]).unwrap_or(42);
-                            for seq in 1..=3 {
-                                let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-                                let res = unsafe { legacy_drv_e1000::transmit_e1000_frame(mmio, dma_virt, dma_phys, &pkt[..flen.max(60)]) };
-                                let t1 = unsafe { core::arch::x86_64::_rdtsc() };
-                                let us = t1.saturating_sub(t0) / (tsc_mhz.max(1) as u64);
-                                crate::kprintln!("ARP TX frame -> {} seq={} status={:?} tx_time={} us", target, seq, res, us);
-                            }
-                            free_dma_page(dma_phys);
-                            sent = true;
-                        }
-                        break;
+            let mut count: u16 = 4;
+            let mut target: &str = "gateway";
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let a = args[idx].as_str();
+                if a == "-c" {
+                    if let Some(n) = args.get(idx + 1).and_then(|s| s.parse::<u16>().ok()) {
+                        count = n.clamp(1, 16);
                     }
+                    idx += 2;
+                    continue;
+                }
+                if !a.starts_with('-') {
+                    target = a;
+                }
+                idx += 1;
+            }
+            let rep = crate::net::ping_host(target, count, tsc_mhz);
+            if let Some(err) = rep.fatal_err {
+                crate::kprintln!("ping: {}", err);
+                return;
+            }
+            crate::kprintln!(
+                "PING {} ({}) via {}:",
+                rep.target_label,
+                crate::net::format_ipv4(rep.dst_ip),
+                rep.ifname
+            );
+            for s in &rep.samples {
+                if s.ok {
+                    crate::kprintln!(
+                        "64 bytes from {}: icmp_seq={} ttl={} time={} us",
+                        crate::net::format_ipv4(rep.dst_ip),
+                        s.seq,
+                        s.ttl,
+                        s.rtt_us
+                    );
+                } else {
+                    crate::kprintln!(
+                        "icmp_seq={} {}",
+                        s.seq,
+                        s.err.as_deref().unwrap_or("timeout")
+                    );
                 }
             }
-            if !sent {
-                crate::kprintln!("ping: no e1000 NIC active & IPv4/ICMP stack NOT IMPLEMENTED.");
-            }
+            let loss = if rep.tx == 0 {
+                100
+            } else {
+                ((rep.tx.saturating_sub(rep.rx) as u32) * 100) / (rep.tx as u32)
+            };
+            crate::kprintln!(
+                "--- {} ping statistics ---\n{} packets transmitted, {} packets received, {}% packet loss",
+                rep.target_label, rep.tx, rep.rx, loss
+            );
         }
         "traceroute" => {
             crate::kprintln!("traceroute: IPv4/ICMP multi-hop probe NOT IMPLEMENTED.");
@@ -1107,22 +1264,37 @@ pub fn net_cmds(op: &str, args: &[String], tsc_mhz: u32) {
         }
         "fetch" => {
             let Some(url) = args.first() else {
-                crate::kprintln!("Usage: fetch <file:///path|url>");
+                crate::kprintln!("Usage: fetch <http://host/path | file:///path> [out_path]");
                 return;
             };
-            let vfs = VFS.lock();
             if let Some(local) = url.strip_prefix("file://") {
+                let vfs = VFS.lock();
                 match vfs.read(local) {
                     Some(b) => crate::kprintln!("[fetch] Local {} ({} B)", local, b.len()),
                     None => crate::kprintln!("[fetch] {}: not in LegacyFS", local),
                 }
             } else {
-                let xml = vfs.read("/etc/download-repo.xml").and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-                let parsed = parse_download_repo_xml(&xml);
-                let matched = parsed.items.iter().find(|i| i.url == *url || i.name == *url);
-                match matched {
-                    Some(it) => crate::kprintln!("[fetch] Matched offline XML entry '{}' ({}) — HTTP/TCP fetch NOT IMPLEMENTED", it.name, it.url),
-                    None => crate::kprintln!("[fetch] HTTP/TCP client NOT IMPLEMENTED ({})", url),
+                match crate::net::http_get(url, tsc_mhz) {
+                    Ok(resp) => {
+                        crate::kprintln!(
+                            "[fetch] HTTP {} {} | {} | {} B ({})",
+                            resp.status_code, resp.status_text, resp.content_type, resp.body.len(), resp.final_url
+                        );
+                        if let Some(out_path) = args.get(1) {
+                            let len = resp.body.len();
+                            VFS.lock().write(out_path, resp.body);
+                            let _ = crate::persist::sync_vfs();
+                            crate::kprintln!("[fetch] Saved {} bytes to {}", len, out_path);
+                        } else if let Ok(txt) = core::str::from_utf8(&resp.body) {
+                            for line in txt.lines().take(24) {
+                                crate::kprintln!("{}", line);
+                            }
+                            if txt.lines().count() > 24 {
+                                crate::kprintln!("... ({} total bytes; pass an output path to save)", resp.body.len());
+                            }
+                        }
+                    }
+                    Err(e) => crate::kprintln!("[fetch] {}", e),
                 }
             }
         }
@@ -1149,9 +1321,22 @@ pub fn sysrc_cmd(args: &[String], has_root: bool) {
             crate::kprintln!("[PERM] Root required to modify /etc/rc.conf.");
             return;
         }
-        let updated = set_kv_value(&rc, k.trim(), v.trim().trim_matches('"'), true);
+        let key = k.trim();
+        let val = v.trim().trim_matches('"');
+        let updated = set_kv_value(&rc, key, val, true);
         vfs.write("/etc/rc.conf", updated.into_bytes());
-        crate::kprintln!("{}: -> {}", k.trim(), v.trim());
+        drop(vfs);
+        let _ = crate::persist::sync_vfs();
+        if key == "keymap" {
+            let _ = crate::arch::set_keymap(val);
+        } else if key == "hostname" {
+            fb_console::set_hostname(val);
+        } else if key == "console_theme" {
+            if let Some(t) = legacy_lib_ui::theme_by_name(val) {
+                fb_console::apply_theme(t);
+            }
+        }
+        crate::kprintln!("{}: -> {}", key, val);
     } else if let Some(val) = get_kv_value(&rc, expr) {
         crate::kprintln!("{}: {}", expr, val);
     } else {
@@ -1174,11 +1359,13 @@ pub fn shutdown_init_cmd(op: &str, args: &[String], has_root: bool) {
     }
     let first = args.first().map(|s| s.as_str()).unwrap_or("");
     if (op == "shutdown" && first == "-r") || (op == "init" && first == "6") {
+        let _ = crate::persist::sync_vfs();
         crate::kprintln!("[init] Rebooting LegacyOS...");
         reboot_8042();
     } else if (op == "shutdown" && (first == "-p" || first == "-h" || first.is_empty()))
         || (op == "init" && first == "0")
     {
+        let _ = crate::persist::sync_vfs();
         crate::kprintln!("[init] Powering off LegacyOS...");
         system_poweroff();
     } else {
@@ -1187,13 +1374,14 @@ pub fn shutdown_init_cmd(op: &str, args: &[String], has_root: bool) {
 }
 
 pub fn kenv_cmd(filter: Option<&str>) {
-    let cpu = detect_cpu();
+    let cpu = crate::hal::cpu_info();
+    let mount_from = format!("{}:legacyfs", crate::persist::mounted_root_device());
     let pairs = [
         ("kern.loader", "Limine v8"),
         ("kern.ostype", "LegacyOS"),
         ("kern.arch", "x86_64"),
         ("hw.hv", cpu.hypervisor_sig.as_str()),
-        ("vfs.root.mountfrom", "ram0:legacyfs"),
+        ("vfs.root.mountfrom", mount_from.as_str()),
         ("console", "vt0,comconsole"),
     ];
     for (k, v) in pairs {
@@ -1213,8 +1401,8 @@ pub fn iostat_systat_fstat_cmd(op: &str) {
             let fs = VFS.lock().fs_stats();
             if let Some(s) = fs {
                 crate::kprintln!(
-                    "LegacyFS (ram0): block_size={}B used={}/{} blocks ({} allocated) read_ops={} write_ops={}",
-                    s.block_size, s.used_blocks, s.total_blocks, s.backing_blocks_allocated, s.read_ops, s.write_ops
+                    "LegacyFS ({}): block_size={}B used={}/{} blocks ({} allocated) read_ops={} write_ops={}",
+                    crate::persist::mounted_root_device(), s.block_size, s.used_blocks, s.total_blocks, s.backing_blocks_allocated, s.read_ops, s.write_ops
                 );
             }
             crate::kprintln!("ATA PIO status ports: primary={:#04x} secondary={:#04x}", pri, sec);
@@ -1328,101 +1516,99 @@ pub fn help_discovery_cmd(op: &str, arg: Option<&str>) {
 
 pub fn netcheck_cmd(tsc_mhz: u32) {
     crate::kprintln!("=== LegacyOS Internet & Network Connectivity Check ===");
-    let devs = unsafe { scan_pci() };
-
-    for d in &devs {
-        if legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id) && d.bar0_phys != 0 {
-            unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
-            let Some(mmio) = (unsafe { map_mmio_pages(d.bar0_phys, 24) }) else {
-                crate::kprintln!("[netcheck] Failed to map e1000 BAR0 MMIO.");
-                return;
-            };
-            let info = unsafe { legacy_drv_e1000::probe_e1000_mmio(mmio) };
-            crate::kprintln!(
-                "  NIC:     Intel 82540EM/e1000 ({:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
-                info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5]
-            );
+    match crate::net::ensure_online(tsc_mhz) {
+        Ok(s) => {
+            crate::kprintln!("  NIC:     {} ({})", s.driver_name, s.ifname);
+            crate::kprintln!("  MAC:     {}", crate::net::format_mac(s.mac));
             crate::kprintln!(
                 "  Link:    {} ({} Mbps, full_duplex={})",
-                if info.link_up { "UP" } else { "DOWN" },
-                info.speed_mbps,
-                info.full_duplex
+                if s.link_up { "UP" } else { "DOWN" },
+                s.speed_mbps,
+                s.full_duplex
             );
-
-            if !info.link_up {
-                crate::kprintln!("  Result:  OFFLINE (No physical/virtual Ethernet carrier).");
+            if !s.link_up {
+                crate::kprintln!("  Result:  OFFLINE (No Ethernet link carrier detected — check cable or VirtualBox Cable Connected).");
                 return;
             }
-
-            if let Some((dma_phys, dma_virt)) = alloc_dma_page() {
-                let mut pkt = [0u8; 64];
-                let flen = build_arp_request(&mut pkt, info.mac, [10, 0, 2, 15], [10, 0, 2, 2]).unwrap_or(42);
-                let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-                let res = unsafe {
-                    legacy_drv_e1000::probe_e1000_gateway_arp(mmio, dma_virt, dma_phys, &pkt[..flen.max(60)])
-                };
-                let t1 = unsafe { core::arch::x86_64::_rdtsc() };
-                free_dma_page(dma_phys);
-
-                let us = t1.saturating_sub(t0) / (tsc_mhz.max(1) as u64);
-                let after = unsafe { legacy_drv_e1000::probe_e1000_mmio(mmio) };
-                match res {
-                    Ok((true, rx_buf, rx_len)) => {
-                        let ethertype = u16::from_be_bytes([rx_buf[12], rx_buf[13]]);
+            if s.ip == [0; 4] {
+                crate::kprintln!("  IPv4:    Not assigned (DHCP server did not respond).");
+                crate::kprintln!("  Result:  LINK UP (no DHCP lease; try 'ifconfig dhcp' or 'ifconfig <ip> gw <gw>').");
+                return;
+            }
+            crate::kprintln!(
+                "  IPv4:    {}  netmask {}  gateway {}  dns {} ({})",
+                crate::net::format_ipv4(s.ip),
+                crate::net::format_ipv4(s.mask),
+                crate::net::format_ipv4(s.gateway),
+                crate::net::format_ipv4(s.dns),
+                if s.dhcp_leased { "DHCP" } else { "Static" }
+            );
+            let gw_ping = crate::net::ping_host("gateway", 1, tsc_mhz);
+            if let Some(first) = gw_ping.samples.first().filter(|x| x.ok) {
+                crate::kprintln!(
+                    "  Gateway: {} REACHABLE (ICMP echo rtt={} us, ttl={})",
+                    crate::net::format_ipv4(gw_ping.dst_ip),
+                    first.rtt_us,
+                    first.ttl
+                );
+            } else {
+                crate::kprintln!(
+                    "  Gateway: {} no ICMP echo reply ({})",
+                    crate::net::format_ipv4(s.gateway),
+                    gw_ping.fatal_err.as_deref().unwrap_or("timed out")
+                );
+            }
+            let inet_ping = crate::net::ping_host("1.1.1.1", 1, tsc_mhz);
+            let dns_ok = crate::net::resolve_dns_a("example.com", tsc_mhz);
+            match (inet_ping.samples.first().filter(|x| x.ok), dns_ok) {
+                (Some(p), Ok(addr)) => {
+                    crate::kprintln!(
+                        "  Internet: ONLINE (1.1.1.1 ICMP rtt={} us; DNS example.com -> {})",
+                        p.rtt_us,
+                        crate::net::format_ipv4(addr)
+                    );
+                }
+                (Some(p), Err(de)) => {
+                    crate::kprintln!(
+                        "  Internet: ONLINE via IPv4 (1.1.1.1 rtt={} us; DNS: {})",
+                        p.rtt_us, de
+                    );
+                }
+                (None, Ok(addr)) => {
+                    crate::kprintln!(
+                        "  Internet: ONLINE (DNS example.com -> {}; ICMP blocked/filtered)",
+                        crate::net::format_ipv4(addr)
+                    );
+                }
+                (None, Err(_)) => {
+                    crate::kprintln!("  Internet: LOCAL LAN/NAT ONLY (DHCP+NIC active; external ping/DNS timed out).");
+                }
+            }
+        }
+        Err(err) => {
+            crate::kprintln!("  Driver:  {}", err);
+            let devs = unsafe { scan_pci() };
+            let snap = crate::hal::probe_network_hardware();
+            let mut listed = false;
+            for d in &devs {
+                if d.class_code == 0x02 {
+                    listed = true;
+                    if d.subclass == 0x80 {
                         crate::kprintln!(
-                            "  Gateway: 10.0.2.2 REACHABLE ({:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, rx={}B etype={:#06x}, rtt={} us)",
-                            rx_buf[6], rx_buf[7], rx_buf[8], rx_buf[9], rx_buf[10], rx_buf[11],
-                            rx_len, ethertype, us
+                            "  Wi-Fi:   {} (PCI {:04x}:{:04x}) - {}",
+                            snap.wifi_name, d.vendor_id, d.device_id, snap.wifi_status
                         );
-                        crate::kprintln!("  Result:  ONLINE (e1000 NAT/LAN TX+RX verified; GPTC={} GPRC={}).", after.good_tx_packets, after.good_rx_packets);
-                    }
-                    Ok((false, _, _)) => {
+                    } else {
                         crate::kprintln!(
-                            "  Gateway: TX sent OK (GPTC={} -> {}), no ARP reply within probe window (check NAT/DHCP).",
-                            info.good_tx_packets, after.good_tx_packets
+                            "  PCI NIC: {:04x}:{:04x} ({})",
+                            d.vendor_id, d.device_id, d.description
                         );
-                        crate::kprintln!("  Result:  LINK UP (TX verified; awaiting external NAT/router response).");
-                    }
-                    Err(e) => {
-                        crate::kprintln!("  Result:  ERR ({})", e);
                     }
                 }
             }
-            return;
-        }
-    }
-
-    let mut generic_nic_found = false;
-    let snap = crate::hal::probe_network_hardware();
-    if snap.has_ethernet && snap.ethernet_link_known {
-        generic_nic_found = true;
-        let m = snap.ethernet_mac;
-        crate::kprintln!(
-            "  NIC:     {} ({:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
-            snap.ethernet_name, m[0], m[1], m[2], m[3], m[4], m[5]
-        );
-        if snap.ethernet_up {
-            crate::kprintln!("  Link:    UP ({} Mbps)", snap.ethernet_speed_mbps);
-            crate::kprintln!("  Result:  LINK UP (carrier read from controller registers; gateway ARP probe is only implemented for e1000).");
-        } else {
-            crate::kprintln!("  Link:    DOWN");
-            crate::kprintln!("  Result:  OFFLINE (no carrier detected by the controller).");
-        }
-    }
-    for d in &devs {
-        if d.class_code == 0x02 && !(snap.has_ethernet && snap.ethernet_link_known && d.subclass == 0x00) {
-            generic_nic_found = true;
-            if d.subclass == 0x80 {
-                crate::kprintln!("  Wi-Fi:   {} (PCI {:04x}:{:04x}) - {}", snap.wifi_name, d.vendor_id, d.device_id, snap.wifi_status);
-            } else {
-                crate::kprintln!(
-                    "  NIC:     PCI {:04x}:{:04x} ({}) - no driver for this controller; link state unknown",
-                    d.vendor_id, d.device_id, d.description
-                );
+            if !listed {
+                crate::kprintln!("  Result:  NO NIC DETECTED (enable Intel PRO/1000, AMD PCnet, VirtIO-Net, or Realtek RTL8111/8168).");
             }
         }
-    }
-    if !generic_nic_found {
-        crate::kprintln!("  Result:  NO NIC DETECTED (enable Intel PRO/1000 MT 82540EM NAT in VirtualBox).");
     }
 }

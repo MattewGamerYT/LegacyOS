@@ -1,5 +1,5 @@
 use core::sync::atomic::Ordering;
-use legacy_drv_amdgpu::{classify_amd_gpu, drv_amdgpu_match, probe_amdgpu_info, AmdGpuGeneration};
+use legacy_drv_amdgpu::{classify_amd_gpu, drv_amdgpu_match, probe_amdgpu_info};
 use legacy_drv_nvidia::drv_nvidia_match;
 use legacy_drv_vbox::drv_vbox_match;
 use legacy_lib_gfx::{fill_rect_alpha, fill_rect_fast, pack_argb, SurfaceDesc};
@@ -75,8 +75,10 @@ pub fn probe_display_hardware() -> DisplayHardwareCaps {
                 "UEFI GOP Fixed Timing (AMDGPU DCN modeset/165Hz NOT IMPLEMENTED)"
             } else if drv_nvidia_match(d.vendor_id, d.class_code) {
                 "UEFI GOP Fixed Timing (NVIDIA KMS modeset NOT IMPLEMENTED)"
+            } else if d.vendor_id == legacy_drv_vbox::PCI_VENDOR_VMWARE && d.device_id == legacy_drv_vbox::PCI_DEV_VMSVGA {
+                "UEFI GOP + VirtualBox/VMware VMSVGA II FIFO/I/O detected (host-controlled refresh)"
             } else if vbe_id.is_some() {
-                "UEFI GOP + Bochs/VBox VBE I/O detected (host refresh controlled by hypervisor)"
+                "UEFI GOP + Bochs/VBox VBE I/O detected (host-controlled refresh)"
             } else {
                 "UEFI GOP Fixed Timing (hardware modeset NOT IMPLEMENTED)"
             };
@@ -166,11 +168,10 @@ pub fn probe_vulkan_runtime() -> VkPhysicalDeviceInfo {
                 api_version: VK_API_VERSION_1_3,
                 vendor_id: d.vendor_id as u32,
                 device_id: d.device_id as u32,
-                device_type: match info.generation {
-                    AmdGpuGeneration::Navi14Rdna1
-                    | AmdGpuGeneration::Rdna2
-                    | AmdGpuGeneration::Rdna3 => VkPhysicalDeviceType::DiscreteGpu,
-                    _ => VkPhysicalDeviceType::IntegratedGpu,
+                device_type: if info.integrated {
+                    VkPhysicalDeviceType::IntegratedGpu
+                } else {
+                    VkPhysicalDeviceType::DiscreteGpu
                 },
                 backend_mode: VulkanBackendMode::SoftwareGopRasterizer,
                 icd_implemented: false,

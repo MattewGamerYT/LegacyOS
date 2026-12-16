@@ -253,9 +253,12 @@ pub fn install_app(id: &str) -> Result<String, &'static str> {
     let Some(spec) = DEFAULT_APPS.iter().find(|a| a.id == id) else {
         return Err("application ID not found in native catalog");
     };
-    let mut vfs = VFS.lock();
-    vfs.write(spec.exec_path, build_app_ex_image(spec));
-    vfs.write(spec.manifest_path, build_app_manifest(spec));
+    {
+        let mut vfs = VFS.lock();
+        vfs.write(spec.exec_path, build_app_ex_image(spec));
+        vfs.write(spec.manifest_path, build_app_manifest(spec));
+    }
+    let _ = crate::persist::sync_vfs();
     Ok(format!("Installed {} -> {}", spec.name, spec.exec_path))
 }
 
@@ -263,10 +266,12 @@ pub fn uninstall_app(id: &str) -> Result<String, &'static str> {
     let exec_path = format!("/bin/apps/{}.ex", id);
     let manifest_path = format!("/etc/apps/{}.app", id);
     SYS_STATE.lock().remove_by_exec_path(&exec_path);
-    let mut vfs = VFS.lock();
-    let rm_manifest = vfs.remove(&manifest_path);
-    let rm_exec = vfs.remove(&exec_path);
+    let (rm_manifest, rm_exec) = {
+        let mut vfs = VFS.lock();
+        (vfs.remove(&manifest_path), vfs.remove(&exec_path))
+    };
     if rm_manifest || rm_exec {
+        let _ = crate::persist::sync_vfs();
         Ok(format!("Uninstalled '{}' from LegacyFS", id))
     } else {
         Err("application is not installed")

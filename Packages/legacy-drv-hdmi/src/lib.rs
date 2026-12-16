@@ -6,8 +6,30 @@
 //! and AMD Radeon RX 5500 XT / Renoir Vega HDMI Audio HDA (`1002:AB38`, `1002:1637`) matching.
 
 pub const PCI_VENDOR_AMD: u16 = 0x1002;
-pub const PCI_DEV_NAVI10_HDMI_AUDIO: u16 = 0xAB38;
+pub const PCI_DEV_POLARIS_HDMI_AUDIO: u16 = 0xAAF0;
+pub const PCI_DEV_BAFFIN_HDMI_AUDIO: u16 = 0xAAE8;
+pub const PCI_DEV_VEGA10_HDMI_AUDIO: u16 = 0xAAF8;
+pub const PCI_DEV_RAVEN_HDMI_AUDIO: u16 = 0x15DE;
 pub const PCI_DEV_RENOIR_HDMI_AUDIO: u16 = 0x1637;
+pub const PCI_DEV_REMBRANDT_HDMI_AUDIO: u16 = 0x1640;
+pub const PCI_DEV_NAVI2X_HDMI_AUDIO: u16 = 0xAB28;
+pub const PCI_DEV_NAVI3X_HDMI_AUDIO: u16 = 0xAB30;
+pub const PCI_DEV_NAVI10_HDMI_AUDIO: u16 = 0xAB38;
+
+pub fn hdmi_audio_name(device: u16) -> &'static str {
+    match device {
+        PCI_DEV_POLARIS_HDMI_AUDIO => "AMD Ellesmere/Polaris HDMI Audio",
+        PCI_DEV_BAFFIN_HDMI_AUDIO => "AMD Baffin/Polaris 11 HDMI Audio",
+        PCI_DEV_VEGA10_HDMI_AUDIO => "AMD Vega 10 HDMI/DP Audio",
+        PCI_DEV_RAVEN_HDMI_AUDIO => "AMD Raven/Picasso HDMI/DP Audio",
+        PCI_DEV_RENOIR_HDMI_AUDIO => "AMD Renoir/Cezanne HDMI/DP Audio",
+        PCI_DEV_REMBRANDT_HDMI_AUDIO => "AMD Rembrandt/Raphael/Phoenix HDMI/DP Audio",
+        PCI_DEV_NAVI2X_HDMI_AUDIO => "AMD Navi 21/22/23 HDMI/DP Audio",
+        PCI_DEV_NAVI3X_HDMI_AUDIO => "AMD Navi 31/32/33 HDMI/DP Audio",
+        PCI_DEV_NAVI10_HDMI_AUDIO => "AMD Navi 10/14 HDMI/DP Audio",
+        _ => "AMD Radeon HDMI/DP Audio",
+    }
+}
 
 pub const EDID_HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
 
@@ -131,7 +153,18 @@ pub const SAMPLE_HDMI_EDID_128: [u8; 128] = build_sample_hdmi_edid();
 #[no_mangle]
 pub extern "C" fn drv_hdmi_audio_match(vendor: u16, device: u16) -> bool {
     vendor == PCI_VENDOR_AMD
-        && (device == PCI_DEV_NAVI10_HDMI_AUDIO || device == PCI_DEV_RENOIR_HDMI_AUDIO)
+        && matches!(
+            device,
+            PCI_DEV_POLARIS_HDMI_AUDIO
+                | PCI_DEV_BAFFIN_HDMI_AUDIO
+                | PCI_DEV_VEGA10_HDMI_AUDIO
+                | PCI_DEV_RAVEN_HDMI_AUDIO
+                | PCI_DEV_RENOIR_HDMI_AUDIO
+                | PCI_DEV_REMBRANDT_HDMI_AUDIO
+                | PCI_DEV_NAVI2X_HDMI_AUDIO
+                | PCI_DEV_NAVI3X_HDMI_AUDIO
+                | PCI_DEV_NAVI10_HDMI_AUDIO
+        )
 }
 
 #[no_mangle]
@@ -141,4 +174,28 @@ pub extern "C" fn drv_hdmi_edid_valid_ptr(ptr: *const u8, len: usize) -> bool {
     }
     let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
     validate_edid_checksum(slice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amd_hdmi_audio_ids_match() {
+        assert!(drv_hdmi_audio_match(PCI_VENDOR_AMD, 0xAB38));
+        assert!(drv_hdmi_audio_match(PCI_VENDOR_AMD, 0xAB28));
+        assert!(drv_hdmi_audio_match(PCI_VENDOR_AMD, 0xAB30));
+        assert!(drv_hdmi_audio_match(PCI_VENDOR_AMD, 0xAAF0));
+        assert!(drv_hdmi_audio_match(PCI_VENDOR_AMD, 0x1637));
+        assert!(drv_hdmi_audio_match(PCI_VENDOR_AMD, 0x1640));
+        assert!(!drv_hdmi_audio_match(PCI_VENDOR_AMD, 0x7340));
+        assert!(!drv_hdmi_audio_match(0x8086, 0xAB38));
+    }
+
+    #[test]
+    fn sample_edid_parses_1080p60() {
+        let edid = parse_edid_block(&SAMPLE_HDMI_EDID_128).unwrap();
+        assert!(edid.checksum_valid);
+        assert_eq!((edid.width_px, edid.height_px, edid.refresh_hz), (1920, 1080, 60));
+    }
 }

@@ -85,6 +85,12 @@ pub trait BlockDevice {
     }
 }
 
+#[inline]
+fn alloc_block_buf() -> Box<[u8; BLOCK_SIZE]> {
+    let boxed: Box<[u8]> = vec![0u8; BLOCK_SIZE].into_boxed_slice();
+    core::convert::TryInto::try_into(boxed).unwrap_or_else(|_| unreachable!())
+}
+
 /// Sparse 4 KiB LBA-addressed RAM block device implementing `BlockDevice`.
 /// Unwritten LBAs read back as zero blocks without pre-allocating full capacity on the kernel heap.
 pub struct RamBlockDevice {
@@ -135,7 +141,7 @@ impl BlockDevice for RamBlockDevice {
         if let Some(existing) = self.blocks.get_mut(&lba) {
             existing.copy_from_slice(data);
         } else {
-            let mut boxed = Box::new([0u8; BLOCK_SIZE]);
+            let mut boxed = alloc_block_buf();
             boxed.copy_from_slice(data);
             self.blocks.insert(lba, boxed);
         }
@@ -512,7 +518,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
             checksum: 0,
         };
 
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         // Zero bitmap + inode blocks
         for lba in bitmap_start..data_start {
             dev.write_block(lba, &blk)?;
@@ -542,7 +548,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
     }
 
     pub fn mount(mut dev: D) -> Result<Self, LegacyFsError> {
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         dev.read_block(0, &mut blk)?;
         let mut sb = LegacySuperblock::decode(&blk)?;
         sb.mount_count = sb.mount_count.saturating_add(1);
@@ -556,7 +562,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
     }
 
     fn flush_superblock(&mut self) -> Result<(), LegacyFsError> {
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         self.sb.encode(&mut blk);
         self.dev.write_block(0, &blk)
     }
@@ -567,7 +573,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         }
         let blk_idx = self.sb.inode_table_start + id / (INODES_PER_BLOCK as u32);
         let slot = (id as usize) % INODES_PER_BLOCK;
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         self.dev.read_block(blk_idx, &mut blk)?;
         let off = slot * INODE_SIZE;
         Ok(LegacyInode::decode(&blk[off..off + INODE_SIZE]))
@@ -579,7 +585,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         }
         let blk_idx = self.sb.inode_table_start + inode.id / (INODES_PER_BLOCK as u32);
         let slot = (inode.id as usize) % INODES_PER_BLOCK;
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         self.dev.read_block(blk_idx, &mut blk)?;
         let off = slot * INODE_SIZE;
         inode.encode(&mut blk[off..off + INODE_SIZE]);
@@ -587,7 +593,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
     }
 
     fn alloc_inode(&mut self) -> Result<u32, LegacyFsError> {
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         for blk_rel in 0..self.sb.inode_table_blocks {
             let lba = self.sb.inode_table_start + blk_rel;
             self.dev.read_block(lba, &mut blk)?;
@@ -620,7 +626,8 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
     }
 
     fn alloc_block(&mut self) -> Result<u32, LegacyFsError> {
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
+        let zero = alloc_block_buf();
         for b_idx in 0..self.sb.bitmap_blocks {
             let bmp_lba = self.sb.bitmap_start + b_idx;
             self.dev.read_block(bmp_lba, &mut blk)?;
@@ -638,7 +645,6 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
                         }
                         blk[byte_i] |= 1 << bit;
                         self.dev.write_block(bmp_lba, &blk)?;
-                        let zero = [0u8; BLOCK_SIZE];
                         self.dev.write_block(lba, &zero)?;
                         self.sb.free_blocks = self.sb.free_blocks.saturating_sub(1);
                         self.flush_superblock()?;
@@ -657,13 +663,13 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         let bmp_rel = lba / (BLOCK_SIZE as u32 * 8);
         let bit_in_blk = (lba as usize) % (BLOCK_SIZE * 8);
         let bmp_lba = self.sb.bitmap_start + bmp_rel;
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         self.dev.read_block(bmp_lba, &mut blk)?;
         let mask = 1u8 << (bit_in_blk % 8);
         if (blk[bit_in_blk / 8] & mask) != 0 {
             blk[bit_in_blk / 8] &= !mask;
             self.dev.write_block(bmp_lba, &blk)?;
-            let zero = [0u8; BLOCK_SIZE];
+            let zero = alloc_block_buf();
             self.dev.write_block(lba, &zero)?;
             self.sb.free_blocks = self.sb.free_blocks.saturating_add(1);
             self.flush_superblock()?;
@@ -679,7 +685,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
             }
         }
         if inode.indirect != 0 {
-            let mut ind = [0u8; BLOCK_SIZE];
+            let mut ind = alloc_block_buf();
             self.dev.read_block(inode.indirect, &mut ind)?;
             for i in 0..PTRS_PER_BLOCK {
                 let off = i * 4;
@@ -702,7 +708,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         }
         if inode.indirect != 0 {
             let ind_lba = inode.indirect;
-            let mut ind = [0u8; BLOCK_SIZE];
+            let mut ind = alloc_block_buf();
             self.dev.read_block(ind_lba, &mut ind)?;
             for i in 0..PTRS_PER_BLOCK {
                 let off = i * 4;
@@ -737,7 +743,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         }
         let blocks = self.inode_data_blocks(dir_inode)?;
         let mut entries = Vec::new();
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         for lba in blocks {
             self.dev.read_block(lba, &mut blk)?;
             for slot in 0..DIR_ENTRIES_PER_BLOCK {
@@ -775,7 +781,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         new_de.name[..name.len()].copy_from_slice(name.as_bytes());
 
         let existing_blocks = self.inode_data_blocks(&dir_inode)?;
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         for lba in existing_blocks {
             self.dev.read_block(lba, &mut blk)?;
             for slot in 0..DIR_ENTRIES_PER_BLOCK {
@@ -809,7 +815,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
             if dir_inode.indirect == 0 {
                 dir_inode.indirect = self.alloc_block()?;
             }
-            let mut ind = [0u8; BLOCK_SIZE];
+            let mut ind = alloc_block_buf();
             self.dev.read_block(dir_inode.indirect, &mut ind)?;
             for i in 0..PTRS_PER_BLOCK {
                 let off = i * 4;
@@ -836,7 +842,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
             return Err(LegacyFsError::NotDirectory);
         }
         let blocks = self.inode_data_blocks(&dir_inode)?;
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         for lba in blocks {
             self.dev.read_block(lba, &mut blk)?;
             for slot in 0..DIR_ENTRIES_PER_BLOCK {
@@ -955,11 +961,12 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         };
 
         let mut allocated = Vec::with_capacity(needed_blocks);
+        let mut blk = alloc_block_buf();
         for chunk_idx in 0..needed_blocks {
             let start = chunk_idx * BLOCK_SIZE;
             let end = (start + BLOCK_SIZE).min(data.len());
             let lba = self.alloc_block()?;
-            let mut blk = [0u8; BLOCK_SIZE];
+            blk.fill(0);
             blk[..end - start].copy_from_slice(&data[start..end]);
             self.dev.write_block(lba, &blk)?;
             allocated.push(lba);
@@ -972,7 +979,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         }
         if allocated.len() > DIRECT_BLOCKS {
             let ind_lba = self.alloc_block()?;
-            let mut ind = [0u8; BLOCK_SIZE];
+            let mut ind = alloc_block_buf();
             for (idx, &lba) in allocated[DIRECT_BLOCKS..].iter().enumerate() {
                 let off = idx * 4;
                 ind[off..off + 4].copy_from_slice(&lba.to_le_bytes());
@@ -997,7 +1004,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         let blocks = self.inode_data_blocks(&inode)?;
         let total = inode.size as usize;
         let mut out = Vec::with_capacity(total);
-        let mut blk = [0u8; BLOCK_SIZE];
+        let mut blk = alloc_block_buf();
         let mut remaining = total;
         for lba in blocks {
             if remaining == 0 {
@@ -1176,7 +1183,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
 
     pub fn fsck(&self) -> LegacyFsckReport {
         let mut errors = Vec::new();
-        let mut sb_blk = [0u8; BLOCK_SIZE];
+        let mut sb_blk = alloc_block_buf();
         let superblock_crc_ok = match self.dev.read_block(0, &mut sb_blk) {
             Ok(()) => match LegacySuperblock::decode(&sb_blk) {
                 Ok(_) => true,
@@ -1253,7 +1260,7 @@ impl<D: BlockDevice> LegacyFsVolume<D> {
         }
 
         let mut free_bitmap = 0u32;
-        let mut bmp_blk = [0u8; BLOCK_SIZE];
+        let mut bmp_blk = alloc_block_buf();
         for b_idx in 0..self.sb.bitmap_blocks {
             if self.dev.read_block(self.sb.bitmap_start + b_idx, &mut bmp_blk).is_ok() {
                 for byte_i in 0..BLOCK_SIZE {

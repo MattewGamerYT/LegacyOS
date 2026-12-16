@@ -1,7 +1,7 @@
 //! Display configuration and the output stage between the compositor's render buffer and the
 //! real framebuffer. Settings edits a [`DisplayConfig`]; the shell applies it.
 
-use super::settings::{cfg_get, cfg_set, cfg_u32};
+use super::settings::{cfg_get, cfg_set_many, cfg_u32};
 use alloc::format;
 use alloc::string::ToString;
 use legacy_lib_display::{validate_size, ColorLut, Grade, Profile, ScaleQuality, PRESETS};
@@ -28,7 +28,7 @@ impl DisplayConfig {
         let rw = cfg_u32("de_render_w", native_w);
         let rh = cfg_u32("de_render_h", native_h);
         let (render_w, render_h) = match validate_size(rw, rh) {
-            Ok((w, h)) if w <= native_w && h <= native_h => (w, h),
+            Ok((w, h)) => (w, h),
             _ => (native_w, native_h),
         };
         let profile = cfg_u32("de_profile", 0).min(6) as u8;
@@ -50,18 +50,32 @@ impl DisplayConfig {
     }
 
     pub fn save(&self) {
-        cfg_set("de_render_w", &self.render_w.to_string());
-        cfg_set("de_render_h", &self.render_h.to_string());
-        cfg_set("de_quality", &self.quality.to_string());
-        cfg_set("de_refresh_hz", &self.refresh_hz.to_string());
-        cfg_set("de_profile", &self.profile.to_string());
-        cfg_set("de_brightness", &self.brightness.to_string());
-        cfg_set("de_contrast", &self.contrast.to_string());
-        cfg_set("de_gamma", &self.gamma_x100.to_string());
-        cfg_set("de_temperature", &self.temperature.to_string());
-        cfg_set("de_saturation", &self.saturation.to_string());
-        cfg_set("de_keep_aspect", if self.keep_aspect { "1" } else { "0" });
-        cfg_set("de_show_fps", if self.show_fps { "1" } else { "0" });
+        let rw = self.render_w.to_string();
+        let rh = self.render_h.to_string();
+        let q = self.quality.to_string();
+        let hz = self.refresh_hz.to_string();
+        let prof = self.profile.to_string();
+        let br = self.brightness.to_string();
+        let ct = self.contrast.to_string();
+        let gm = self.gamma_x100.to_string();
+        let tp = self.temperature.to_string();
+        let sat = self.saturation.to_string();
+        let ka = if self.keep_aspect { "1" } else { "0" };
+        let sf = if self.show_fps { "1" } else { "0" };
+        cfg_set_many(&[
+            ("de_render_w", &rw),
+            ("de_render_h", &rh),
+            ("de_quality", &q),
+            ("de_refresh_hz", &hz),
+            ("de_profile", &prof),
+            ("de_brightness", &br),
+            ("de_contrast", &ct),
+            ("de_gamma", &gm),
+            ("de_temperature", &tp),
+            ("de_saturation", &sat),
+            ("de_keep_aspect", ka),
+            ("de_show_fps", sf),
+        ]);
     }
 
     pub fn grade(&self) -> Grade {
@@ -99,7 +113,7 @@ impl DisplayConfig {
     }
 }
 
-/// Presets that fit inside the native size (a render size larger than the screen is pointless).
-pub fn available_presets(native_w: u32, native_h: u32) -> alloc::vec::Vec<(u32, u32, &'static str)> {
-    PRESETS.iter().copied().filter(|&(w, h, _)| w <= native_w && h <= native_h).collect()
+/// Returns all valid display presets (the scaler handles both downscaling and upscaling).
+pub fn available_presets(_native_w: u32, _native_h: u32) -> alloc::vec::Vec<(u32, u32, &'static str)> {
+    PRESETS.iter().copied().filter(|&(w, h, _)| validate_size(w, h).is_ok()).collect()
 }

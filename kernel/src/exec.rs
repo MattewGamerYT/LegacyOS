@@ -14,7 +14,10 @@ use crate::sys_state::SYS_STATE;
 use crate::vfs::VFS;
 
 const EXEC_SLOT_VIRT: u64 = 0xFFFF_B000_0000_0000;
-static EXEC_BACKING: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+const EXEC_PAGES: usize = 8;
+pub const MAX_EXEC_BYTES: usize = EXEC_PAGES * 4096;
+
+static EXEC_BACKING: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
 
 extern "sysv64" fn ex_runtime_print(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 || len > 512 {
@@ -65,8 +68,8 @@ pub struct ExecRunReport {
     pub deps: Vec<String>,
 }
 
-/// Validates, resolves `.kl` imports, maps native `x86_64` code payload into an executable page,
-/// and invokes the `.ex` binary with `LegacyRuntimeApi`.
+/// Validates, resolves `.kl` imports, maps native `x86_64` code payload across up to 32 KiB
+/// executable pages at `EXEC_SLOT_VIRT`, and invokes the `.ex` binary with `LegacyRuntimeApi`.
 pub fn execute_ex_binary(path: &str, tsc_mhz: u32) -> Result<ExecRunReport, &'static str> {
     let (raw_bytes, resolved_kls, total_kls, deps, entry_vaddr, pkg_count, kl_count) = {
         let vfs = VFS.lock();
@@ -78,8 +81,8 @@ pub fn execute_ex_binary(path: &str, tsc_mhz: u32) -> Result<ExecRunReport, &'st
         let seg = parsed.segments.first().ok_or("missing LXEX code segment")?;
         let off = seg.file_offset as usize;
         let len = seg.file_size as usize;
-        if len == 0 || len > 4096 || off.saturating_add(len) > data.len() {
-            return Err("invalid or oversized .ex segment");
+        if len == 0 || len > MAX_EXEC_BYTES || off.saturating_add(len) > data.len() {
+            return Err("invalid or oversized .ex segment (max 32 KiB)");
         }
         let (ok, total) = vfs.resolve_kl_deps(&parsed.kl_dependencies);
         (
@@ -93,23 +96,29 @@ pub fn execute_ex_binary(path: &str, tsc_mhz: u32) -> Result<ExecRunReport, &'st
         )
     };
 
-    let virt_addr = {
+    let pages_needed = (raw_bytes.len() + 4095) / 4096;
+    let backing = {
         let mut slot = EXEC_BACKING.lock();
-        if let Some((_, v)) = *slot {
-            v
-        } else {
+        while slot.len() < pages_needed {
+            let idx = slot.len();
             let (phys, hhdm_ptr) = alloc_dma_page().ok_or("out of physical frames for .ex")?;
-            unsafe { map_exec_page(phys, EXEC_SLOT_VIRT)? };
-            let v = hhdm_ptr as usize;
-            *slot = Some((phys, v));
-            v
+            let virt = EXEC_SLOT_VIRT + (idx as u64) * 4096;
+            unsafe { map_exec_page(phys, virt)? };
+            slot.push((phys, hhdm_ptr as usize));
         }
+        slot.clone()
     };
-    let virt_ptr = virt_addr as *mut u8;
 
-    unsafe {
-        core::ptr::write_bytes(virt_ptr, 0xCC, 4096); // int3 guard fill
-        core::ptr::copy_nonoverlapping(raw_bytes.as_ptr(), virt_ptr, raw_bytes.len());
+    for (page_idx, &(_, hhdm_virt)) in backing.iter().enumerate() {
+        let page_ptr = hhdm_virt as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(page_ptr, 0xCC, 4096); // int3 guard fill
+            let start = page_idx * 4096;
+            if start < raw_bytes.len() {
+                let chunk = (raw_bytes.len() - start).min(4096);
+                core::ptr::copy_nonoverlapping(raw_bytes.as_ptr().add(start), page_ptr, chunk);
+            }
+        }
     }
 
     let mem = *MEMORY_SUMMARY.lock();

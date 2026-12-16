@@ -6,7 +6,8 @@ use legacy_lib_tui::TextEditorDoc;
 use legacy_lib_ui::theme_by_name;
 
 use crate::arch::{
-    pop_key_event, KEY_CTRL_S, KEY_CTRL_X, KEY_DOWN, KEY_ESC, KEY_LEFT, KEY_RIGHT, KEY_UP,
+    drain_input_buffers, is_raw_key_mode, pop_key_event, set_raw_key_mode, KEY_CTRL_S, KEY_CTRL_X,
+    KEY_DOWN, KEY_ESC, KEY_LEFT, KEY_RIGHT, KEY_UP,
 };
 use crate::fb_console::{self, draw_text_on_surface, CELL_H, CELL_W};
 use crate::gfx;
@@ -47,6 +48,11 @@ pub fn run_text_editor(path: &str) {
         pitch_pixels: geom.pitch_bytes / 4,
     };
 
+    let was_raw = is_raw_key_mode();
+    set_raw_key_mode(false);
+    drain_input_buffers();
+    fb_console::mark_tui_framebuffer_used();
+
     let visible_rows = ((geom.height.saturating_sub(CELL_H * 3)) / CELL_H).max(4);
     let max_cols = ((geom.width.saturating_sub(CELL_W * 6)) / CELL_W).max(16);
 
@@ -66,6 +72,7 @@ pub fn run_text_editor(path: &str) {
             KEY_CTRL_S => {
                 let saved = doc.serialize();
                 VFS.lock().write(path, saved.as_bytes().to_vec());
+                let _ = crate::persist::sync_vfs();
                 doc.dirty = false;
                 if path == "/etc/rc.conf" {
                     if let Some(host) = get_kv_value(&saved, "hostname") {
@@ -75,6 +82,9 @@ pub fn run_text_editor(path: &str) {
                         if let Some(theme) = theme_by_name(&tname) {
                             fb_console::apply_theme(theme);
                         }
+                    }
+                    if let Some(km) = get_kv_value(&saved, "keymap") {
+                        let _ = crate::arch::set_keymap(&km);
                     }
                     status_msg = format!("Saved {} ({} B) & applied live!", path, saved.len());
                 } else {
@@ -98,6 +108,8 @@ pub fn run_text_editor(path: &str) {
         }
     }
 
+    set_raw_key_mode(was_raw);
+    drain_input_buffers();
     fb_console::restore_console_view();
 }
 

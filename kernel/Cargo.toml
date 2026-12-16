@@ -30,7 +30,6 @@ legacy-lib-fs = { path = "../Packages/legacy-lib-fs" }
 legacy-lib-legacyfs = { path = "../Packages/legacy-lib-legacyfs" }
 legacy-lib-elf = { path = "../Packages/legacy-lib-elf" }
 legacy-lib-auth = { path = "../Packages/legacy-lib-auth" }
-legacy-lib-wm = { path = "../Packages/legacy-lib-wm" }
 legacy-lib-wayland = { path = "../Packages/legacy-lib-wayland" }
 legacy-lib-audio = { path = "../Packages/legacy-lib-audio" }
 legacy-lib-archive = { path = "../Packages/legacy-lib-archive" }
@@ -52,7 +51,6 @@ legacy-drv-generic = { path = "../Packages/legacy-drv-generic" }
 legacy-drv-virtio = { path = "../Packages/legacy-drv-virtio" }
 legacy-drv-acpi-ec = { path = "../Packages/legacy-drv-acpi-ec" }
 legacy-lib-crc = { path = "../Packages/legacy-lib-crc" }
-legacy-lib-text = { path = "../Packages/legacy-lib-text" }
 legacy-lib-math = { path = "../Packages/legacy-lib-math" }
 legacy-lib-display = { path = "../Packages/legacy-lib-display" }
 legacy-lib-a11y = { path = "../Packages/legacy-lib-a11y" }
@@ -62,11 +60,12 @@ legacy-lib-leg = { path = "../Packages/legacy-lib-leg" }
 legacy-lib-acpi = { path = "../Packages/legacy-lib-acpi" }
 legacy-lib-edid = { path = "../Packages/legacy-lib-edid" }
 legacy-lib-ipv4 = { path = "../Packages/legacy-lib-ipv4" }
-legacy-lib-color = { path = "../Packages/legacy-lib-color" }
 legacy-drv-rtl8169 = { path = "../Packages/legacy-drv-rtl8169" }
 legacy-drv-e1000e = { path = "../Packages/legacy-drv-e1000e" }
+legacy-drv-pcnet = { path = "../Packages/legacy-drv-pcnet" }
 legacy-drv-wifi = { path = "../Packages/legacy-drv-wifi" }
-legacy-drv-bluetooth = { path = "../Packages/legacy-drv-bluetooth" }
+legacy-lib-py = { path = "../Packages/legacy-lib-py" }
+legacy-lib-cc = { path = "../Packages/legacy-lib-cc" }
 
 [features]
 mousedebug = []

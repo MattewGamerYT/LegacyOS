@@ -5,10 +5,13 @@
 //! from `PHYstatus`, soft reset, and counters. All values are read from hardware; nothing is faked.
 
 pub const PCI_VENDOR_REALTEK: u16 = 0x10EC;
+pub const PCI_DEV_RTL8161: u16 = 0x8161; // Killer E2200 / RTL8111 variant
+pub const PCI_DEV_RTL8167: u16 = 0x8167; // RTL8169SC / RTL8110SC
 pub const PCI_DEV_RTL8168: u16 = 0x8168; // RTL8111/8168/8411 PCIe GbE
 pub const PCI_DEV_RTL8169: u16 = 0x8169; // RTL8169 PCI GbE
 pub const PCI_DEV_RTL8136: u16 = 0x8136; // RTL810x Fast Ethernet
 pub const PCI_DEV_RTL8125: u16 = 0x8125; // RTL8125 2.5GbE
+pub const PCI_DEV_RTL8126: u16 = 0x8126; // RTL8126 5GbE
 pub const PCI_DEV_RTL8139: u16 = 0x8139; // RTL8139 legacy Fast Ethernet
 
 pub const REG_IDR0: usize = 0x00; // MAC address bytes 0..5
@@ -37,18 +40,51 @@ pub struct Rtl8169Info {
     pub family: &'static str,
 }
 
+pub const MII_BMCR: u8 = 0x00;
+pub const MII_BMSR: u8 = 0x01;
+pub const MII_PHYSID1: u8 = 0x02;
+pub const MII_PHYSID2: u8 = 0x03;
+pub const MII_ADVERTISE: u8 = 0x04;
+pub const MII_LPA: u8 = 0x05;
+pub const MII_CTRL1000: u8 = 0x09;
+pub const MII_STAT1000: u8 = 0x0A;
+pub const MII_PAGSR: u8 = 0x1F;
+
+pub const BMCR_RESET: u16 = 1 << 15;
+pub const BMCR_LOOPBACK: u16 = 1 << 14;
+pub const BMCR_ANENABLE: u16 = 1 << 12;
+pub const BMCR_PDOWN: u16 = 1 << 11;
+pub const BMCR_ISOLATE: u16 = 1 << 10;
+pub const BMCR_ANRESTART: u16 = 1 << 9;
+
+pub const BMSR_LSTATUS: u16 = 1 << 2;
+pub const BMSR_ANEGCOMPLETE: u16 = 1 << 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RtlPhyDetails {
+    pub mdio_ok: bool,
+    pub phy_id: u32,
+    pub bmcr: u16,
+    pub bmsr: u16,
+    pub advertise: u16,
+    pub lpa: u16,
+    pub ctrl1000: u16,
+    pub stat1000: u16,
+}
+
 pub fn family_for_device(device: u16) -> &'static str {
     match device {
-        PCI_DEV_RTL8168 => "Realtek RTL8111/8168 PCIe Gigabit Ethernet",
-        PCI_DEV_RTL8169 => "Realtek RTL8169 Gigabit Ethernet",
+        PCI_DEV_RTL8168 | PCI_DEV_RTL8161 => "Realtek RTL8111/8168 PCIe Gigabit Ethernet",
+        PCI_DEV_RTL8169 | PCI_DEV_RTL8167 => "Realtek RTL8169/8110 Gigabit Ethernet",
         PCI_DEV_RTL8125 => "Realtek RTL8125 2.5 Gigabit Ethernet",
+        PCI_DEV_RTL8126 => "Realtek RTL8126 5 Gigabit Ethernet",
         PCI_DEV_RTL8136 => "Realtek RTL810x Fast Ethernet",
         PCI_DEV_RTL8139 => "Realtek RTL8139 Fast Ethernet",
         _ => "Realtek Ethernet",
     }
 }
 
-/// Pure decode of PHYstatus so it can be unit tested without hardware.
+/// Pure decode of 8-bit PHYstatus so it can be unit tested without hardware.
 pub fn decode_phy_status(phy: u8) -> (bool, bool, u16) {
     let speed = if phy & PHY_1000M != 0 {
         1000
@@ -60,6 +96,22 @@ pub fn decode_phy_status(phy: u8) -> (bool, bool, u16) {
         0
     };
     (phy & PHY_LINK != 0, phy & PHY_FULLDUP != 0, speed)
+}
+
+/// Decodes 16-bit PHYstatus (including RTL8125 `_2500bpsF` at bit 12).
+pub fn decode_phy_status_u16(phy: u16) -> (bool, bool, u16) {
+    let speed = if (phy & (1 << 12)) != 0 {
+        2500
+    } else if (phy & (PHY_1000M as u16)) != 0 {
+        1000
+    } else if (phy & (PHY_100M as u16)) != 0 {
+        100
+    } else if (phy & (PHY_10M as u16)) != 0 {
+        10
+    } else {
+        0
+    };
+    ((phy & (PHY_LINK as u16)) != 0, (phy & (PHY_FULLDUP as u16)) != 0, speed)
 }
 
 /// `(mask, value, name)` rows from the Linux `r8169` driver's `rtl_chip_infos` table (GPL-2.0
@@ -136,6 +188,189 @@ pub fn decode_hw_version(tcr: u32) -> u32 {
     tcr & 0xFFF0_0000
 }
 
+/// Reads a 16-bit register from the integrated PHY via `PHYAR` (`0x60`).
+///
+/// # Safety
+/// `mmio` must map at least 0x80 bytes of the Realtek BAR.
+pub unsafe fn phy_read(mmio: *mut u8, reg: u8) -> Option<u16> {
+    let phyar = mmio.add(ring::REG_PHYAR) as *mut u32;
+    let cmd = ((reg as u32) & 0x1F) << 16;
+    core::ptr::write_volatile(phyar, cmd);
+    for _ in 0..400_000u32 {
+        let v = core::ptr::read_volatile(phyar);
+        if (v & ring::PHYAR_FLAG) != 0 {
+            for _ in 0..2_000u32 {
+                core::hint::spin_loop();
+            }
+            return Some((v & 0xFFFF) as u16);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// Writes a 16-bit value to the integrated PHY via `PHYAR` (`0x60`).
+///
+/// # Safety
+/// `mmio` must map at least 0x80 bytes of the Realtek BAR.
+pub unsafe fn phy_write(mmio: *mut u8, reg: u8, val: u16) -> bool {
+    let phyar = mmio.add(ring::REG_PHYAR) as *mut u32;
+    let cmd = ring::PHYAR_FLAG | (((reg as u32) & 0x1F) << 16) | (val as u32);
+    core::ptr::write_volatile(phyar, cmd);
+    for _ in 0..400_000u32 {
+        let v = core::ptr::read_volatile(phyar);
+        if (v & ring::PHYAR_FLAG) == 0 {
+            for _ in 0..2_000u32 {
+                core::hint::spin_loop();
+            }
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Reads a 16-bit GPHY OCP register via `GPHY_OCP` (`0xB8`, used by RTL8125/8126 and newer parts).
+///
+/// # Safety
+/// `mmio` must map at least 0x100 bytes of the Realtek BAR.
+pub unsafe fn gphy_ocp_read(mmio: *mut u8, ocp_reg: u32) -> Option<u16> {
+    let port = mmio.add(ring::REG_GPHY_OCP) as *mut u32;
+    core::ptr::write_volatile(port, ocp_reg << 15);
+    for _ in 0..400_000u32 {
+        let v = core::ptr::read_volatile(port);
+        if (v & ring::OCPAR_FLAG) != 0 {
+            for _ in 0..1_000u32 {
+                core::hint::spin_loop();
+            }
+            return Some((v & 0xFFFF) as u16);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// Writes a 16-bit GPHY OCP register via `GPHY_OCP` (`0xB8`).
+///
+/// # Safety
+/// `mmio` must map at least 0x100 bytes of the Realtek BAR.
+pub unsafe fn gphy_ocp_write(mmio: *mut u8, ocp_reg: u32, val: u16) -> bool {
+    let port = mmio.add(ring::REG_GPHY_OCP) as *mut u32;
+    core::ptr::write_volatile(port, ring::OCPAR_FLAG | (ocp_reg << 15) | (val as u32));
+    for _ in 0..400_000u32 {
+        let v = core::ptr::read_volatile(port);
+        if (v & ring::OCPAR_FLAG) == 0 {
+            for _ in 0..1_000u32 {
+                core::hint::spin_loop();
+            }
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+#[inline]
+pub fn is_2500m_device(device: u16) -> bool {
+    matches!(device, PCI_DEV_RTL8125 | PCI_DEV_RTL8126)
+}
+
+/// Reads an MII register using `GPHY_OCP` (`0xA400 + 2*reg`) on RTL8125/8126, or `PHYAR` on RTL8168/8169/8136.
+///
+/// # Safety
+/// `mmio` must map at least 0x100 bytes of the Realtek BAR.
+pub unsafe fn mii_read_for_device(mmio: *mut u8, device: u16, reg: u8) -> Option<u16> {
+    if is_2500m_device(device) {
+        gphy_ocp_read(mmio, ring::OCP_STD_PHY_BASE + (reg as u32) * 2)
+    } else {
+        phy_read(mmio, reg)
+    }
+}
+
+/// Writes an MII register using `GPHY_OCP` (`0xA400 + 2*reg`) on RTL8125/8126, or `PHYAR` on RTL8168/8169/8136.
+///
+/// # Safety
+/// `mmio` must map at least 0x100 bytes of the Realtek BAR.
+pub unsafe fn mii_write_for_device(mmio: *mut u8, device: u16, reg: u8, val: u16) -> bool {
+    if is_2500m_device(device) {
+        gphy_ocp_write(mmio, ring::OCP_STD_PHY_BASE + (reg as u32) * 2, val)
+    } else {
+        phy_write(mmio, reg, val)
+    }
+}
+
+/// Decodes `(link_up, full_duplex, speed_mbps)` from MII `BMSR` + partner capabilities.
+pub fn decode_mii_link(phy: &RtlPhyDetails) -> (bool, bool, u16) {
+    if !phy.mdio_ok || (phy.bmsr & BMSR_LSTATUS) == 0 {
+        return (false, false, 0);
+    }
+    if (phy.stat1000 & 0x0800) != 0 && (phy.ctrl1000 & 0x0200) != 0 {
+        return (true, true, 1000);
+    }
+    if (phy.stat1000 & 0x0400) != 0 && (phy.ctrl1000 & 0x0100) != 0 {
+        return (true, false, 1000);
+    }
+    let common = phy.advertise & phy.lpa;
+    if (common & 0x0100) != 0 {
+        (true, true, 100)
+    } else if (common & 0x0080) != 0 {
+        (true, false, 100)
+    } else if (common & 0x0040) != 0 {
+        (true, true, 10)
+    } else if (common & 0x0020) != 0 {
+        (true, false, 10)
+    } else {
+        (true, true, 1000)
+    }
+}
+
+/// Reads MII PHY ID and auto-negotiation registers from the RTL8111/8168/8169 PHY.
+///
+/// # Safety
+/// `mmio` must map at least 0x80 bytes of the Realtek BAR.
+pub unsafe fn probe_rtl8169_phy(mmio: *mut u8) -> RtlPhyDetails {
+    probe_rtl8169_phy_for_device(mmio, PCI_DEV_RTL8168)
+}
+
+/// Reads MII PHY ID and auto-negotiation registers for a specific Realtek PCI device ID.
+///
+/// # Safety
+/// `mmio` must map at least 0x100 bytes of the Realtek BAR.
+pub unsafe fn probe_rtl8169_phy_for_device(mmio: *mut u8, device: u16) -> RtlPhyDetails {
+    if !is_2500m_device(device) {
+        let _ = phy_write(mmio, MII_PAGSR, 0x0000);
+    }
+    let Some(bmcr) = mii_read_for_device(mmio, device, MII_BMCR) else {
+        return RtlPhyDetails::default();
+    };
+    let _ = mii_read_for_device(mmio, device, MII_BMSR);
+    let bmsr = mii_read_for_device(mmio, device, MII_BMSR).unwrap_or(0);
+    let id1 = mii_read_for_device(mmio, device, MII_PHYSID1).unwrap_or(0) as u32;
+    let id2 = mii_read_for_device(mmio, device, MII_PHYSID2).unwrap_or(0) as u32;
+    let advertise = mii_read_for_device(mmio, device, MII_ADVERTISE).unwrap_or(0);
+    let lpa = mii_read_for_device(mmio, device, MII_LPA).unwrap_or(0);
+    let ctrl1000 = if device == PCI_DEV_RTL8136 {
+        0
+    } else {
+        mii_read_for_device(mmio, device, MII_CTRL1000).unwrap_or(0)
+    };
+    let stat1000 = if device == PCI_DEV_RTL8136 {
+        0
+    } else {
+        mii_read_for_device(mmio, device, MII_STAT1000).unwrap_or(0)
+    };
+    RtlPhyDetails {
+        mdio_ok: id1 != 0xFFFF && (id1 != 0 || id2 != 0),
+        phy_id: (id1 << 16) | id2,
+        bmcr,
+        bmsr,
+        advertise,
+        lpa,
+        ctrl1000,
+        stat1000,
+    }
+}
+
 /// Reads identity and link state from BAR MMIO.
 ///
 /// # Safety
@@ -145,11 +380,21 @@ pub unsafe fn probe_rtl8169_mmio(mmio: *mut u8, device: u16) -> Rtl8169Info {
     for (i, m) in mac.iter_mut().enumerate() {
         *m = core::ptr::read_volatile(mmio.add(REG_IDR0 + i));
     }
-    let phy = core::ptr::read_volatile(mmio.add(REG_PHYSTATUS));
-    let (link_up, full_duplex, speed_mbps) = decode_phy_status(phy);
+    let (link_up, full_duplex, speed_mbps) = if is_2500m_device(device) {
+        let phy16 = core::ptr::read_volatile(mmio.add(REG_PHYSTATUS) as *const u16);
+        decode_phy_status_u16(phy16)
+    } else {
+        let phy = core::ptr::read_volatile(mmio.add(REG_PHYSTATUS));
+        decode_phy_status(phy)
+    };
     let tcr = core::ptr::read_volatile(mmio.add(REG_TCR) as *const u32);
     let hw_version = decode_hw_version(tcr);
-    let family = if matches!(device, PCI_DEV_RTL8168 | PCI_DEV_RTL8125) { chip_name(tcr) } else { family_for_device(device) };
+    let family = if matches!(device, PCI_DEV_RTL8168 | PCI_DEV_RTL8161 | PCI_DEV_RTL8125 | PCI_DEV_RTL8126 | PCI_DEV_RTL8167 | PCI_DEV_RTL8136) {
+        let c = chip_name(tcr);
+        if c.starts_with("Unknown") { family_for_device(device) } else { c }
+    } else {
+        family_for_device(device)
+    };
     Rtl8169Info { mac, link_up, full_duplex, speed_mbps, hw_version, family }
 }
 
@@ -171,15 +416,32 @@ pub unsafe fn soft_reset(mmio: *mut u8) -> bool {
 #[no_mangle]
 pub extern "C" fn drv_rtl8169_match(vendor: u16, device: u16) -> bool {
     vendor == PCI_VENDOR_REALTEK
-        && matches!(device, PCI_DEV_RTL8168 | PCI_DEV_RTL8169 | PCI_DEV_RTL8136 | PCI_DEV_RTL8125 | PCI_DEV_RTL8139)
+        && matches!(
+            device,
+            PCI_DEV_RTL8168
+                | PCI_DEV_RTL8161
+                | PCI_DEV_RTL8167
+                | PCI_DEV_RTL8169
+                | PCI_DEV_RTL8136
+                | PCI_DEV_RTL8125
+                | PCI_DEV_RTL8126
+                | PCI_DEV_RTL8139
+        )
 }
 
-/// Devices the packet engine in [`nic`] is written for: RTL8168/8111 (PCIe) and RTL8169 (PCI), which
-/// share this descriptor format and register layout. RTL8139 (no descriptor rings), RTL8136
-/// (Fast Ethernet) and RTL8125 (2.5 GbE, different descriptors) are identified but never driven by it,
-/// because writing these registers into another chip's register file can misconfigure the hardware.
+/// Devices the packet engine in [`nic`] is written for: RTL8168/8111/8161 (PCIe) and RTL8169/8167
+/// (PCI), which share this descriptor format and register layout. RTL8139 (no descriptor rings),
+/// RTL8136 (Fast Ethernet) and RTL8125/8126 (2.5/5 GbE, different descriptors) are identified only.
 pub fn packet_engine_supports(vendor: u16, device: u16) -> bool {
-    vendor == PCI_VENDOR_REALTEK && matches!(device, PCI_DEV_RTL8168 | PCI_DEV_RTL8169)
+    vendor == PCI_VENDOR_REALTEK
+        && matches!(device, PCI_DEV_RTL8168 | PCI_DEV_RTL8161 | PCI_DEV_RTL8167 | PCI_DEV_RTL8169)
+}
+
+/// Extended Realtek PCIe/PCI engine support including RTL810x (`8136`) and RTL8125/8126 (`8125`/`8126`).
+pub fn packet_engine_supports_extended(vendor: u16, device: u16) -> bool {
+    packet_engine_supports(vendor, device)
+        || (vendor == PCI_VENDOR_REALTEK
+            && matches!(device, PCI_DEV_RTL8136 | PCI_DEV_RTL8125 | PCI_DEV_RTL8126))
 }
 
 #[cfg(test)]

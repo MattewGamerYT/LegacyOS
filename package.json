@@ -1,0 +1,12 @@
+{
+  "name": "legacyos",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node preview/server.mjs",
+    "start": "node preview/server.mjs",
+    "build": "node --check preview/server.mjs",
+    "lint": "node --check preview/server.mjs"
+  }
+}

@@ -179,6 +179,7 @@ pub mod evt {
     pub const KEYBOARD_ENTER: u16 = 5; // (serial, surface_id)
     pub const KEYBOARD_LEAVE: u16 = 6; // (serial, surface_id)
     pub const KEYBOARD_KEY: u16 = 7; // (serial, time, key, state)
+    pub const POINTER_AXIS: u16 = 8; // (time, axis, delta_signed)
     // wl_output
     pub const OUTPUT_MODE: u16 = 0; // (w, h, refresh_mhz)
 }
@@ -192,6 +193,8 @@ pub const STATE_ACTIVATED: u32 = 2;
 pub const BUTTON_LEFT: u32 = 0x110;
 pub const BUTTON_RIGHT: u32 = 0x111;
 pub const BUTTON_MIDDLE: u32 = 0x112;
+pub const AXIS_VERTICAL: u32 = 0;
+pub const AXIS_HORIZONTAL: u32 = 1;
 pub const KEY_STATE_RELEASED: u32 = 0;
 pub const KEY_STATE_PRESSED: u32 = 1;
 

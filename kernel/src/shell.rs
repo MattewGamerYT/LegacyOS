@@ -31,8 +31,8 @@ use x86_64::instructions::port::Port;
 use crate::acpi::{parse_acpi, read_cmos_rtc, system_poweroff};
 use crate::apps;
 use crate::arch::{
-    mouse_snapshot, play_pcspkr_beep, pop_key_event, read_msr_summary, reboot_8042, KERNEL_TICKS,
-    KEY_CTRL_C, KEY_CTRL_L, KEY_DOWN, KEY_UP,
+    mouse_snapshot, mouse_wheel_info, play_pcspkr_beep, pop_key_event, read_msr_summary, reboot_8042,
+    KERNEL_TICKS, KEY_CTRL_C, KEY_CTRL_L, KEY_DOWN, KEY_UP,
 };
 use crate::bsd_cmds;
 use crate::editor;
@@ -41,7 +41,7 @@ use crate::fb_console;
 use crate::gfx;
 use crate::hal::{
     bind_pci_driver, detect_cpu, detect_hardware_profile, pci_enable_mmio_busmaster,
-    pci_vendor_name, scan_pci, HardwareProfile,
+    pci_ensure_d0, pci_find_mmio_bar, pci_vendor_name, scan_pci, HardwareProfile,
 };
 use legacy_lib_audio::{has_time_unit, parse_duration_ms, parse_hz};
 use crate::klog;
@@ -306,19 +306,22 @@ fn execute_line(
         "help" => {
             crate::kprintln!("LegacyOS Startup CLI (ttyv0 console):");
             crate::kprintln!("  Desktop:   startde [--enable|--disable|--status] | stopde | ui | desktop | nano/vi <path>");
-            crate::kprintln!("  Fetch/UI:  fetchy | theme [name] | hostname [name] | beep <time> [hz]");
+            crate::kprintln!("  Setup:     install (interactive BSD TUI) | date [utc|sync] | theme [name] | hostname [name] | sync");
+            crate::kprintln!("  Fetch/UI:  fetchy | beep <time> [hz]");
             crate::kprintln!("  Users:     create user [--admin] | user --log-in [--root] \"u\" \"p\" | user --log-out");
             crate::kprintln!("             adduser | pw | passwd | id | groups | whoami | users | su | chmod | chown | chflags");
             crate::kprintln!("  Files:     ls [-l] | cp | mv | rm | mkdir | find | grep | sed | awk | cat | less | tar | gzip");
             crate::kprintln!("  Procs:     ps | top | kill | pgrep | pkill | nice | nohup | daemon");
             crate::kprintln!("  Disk/ZFS:  df | du | mount | umount | fsck | newfs | growfs | gpart | geom | zpool | zfs | lsblk");
-            crate::kprintln!("  Network:   netcheck | internet | ifconfig | route | netstat | sockstat | ping | traceroute | ssh | fetch");
+            crate::kprintln!("  Network:   netcheck | internet | ifconfig [dhcp|<ip>] | dhclient | route | netstat | ping | fetch");
             crate::kprintln!("  Services:  service | sysrc | rcctl | shutdown | reboot | init | dmesg | kenv");
             crate::kprintln!("  Inspect:   uname | sysctl | vmstat | iostat | systat | fstat | ktrace | truss | kcheck");
             crate::kprintln!("  Apps/Exec: app [list|catalog|install|launch|stop|remove|info] | exec <path.ex>");
+            crate::kprintln!("  Toolchain: py <file.py> | cc <file.c> | cppc <file.cpp> | rustc <file.rs> | asm <file.asm> | lc <file.leg>");
             crate::kprintln!("  Pkg/Help:  pkg | legacy-update | man | apropos | whatis | which | whereis | type");
             crate::kprintln!("  Hardware:  hwprofile | usb | lsusb | xhci | amd | nvidia | generic | lspci | devinfo | acpi | hda");
         }
+        "install" => crate::installer::run_install_tui(rsdp_addr, tsc_mhz, session),
         "app" => apps::app_cli_cmd(&tokens[1..], session.uid, tsc_mhz, has_root_privilege(session)),
         "create" => create_cmd(&tokens[1..], session),
         "adduser" => {
@@ -376,6 +379,11 @@ fn execute_line(
         "beep" => beep_cmd(arg1, arg2),
         "audioinfo" => audioinfo_cmd(arg1, arg2),
         "lc" => lc_cmd(arg1, arg2),
+        "py" | "python" | "python3" => py_cmd(arg1),
+        "cc" | "gcc" | "clang" => cc_cmd(legacy_lib_cc::Language::C, arg1, arg2),
+        "cppc" | "g++" | "clang++" => cc_cmd(legacy_lib_cc::Language::Cpp, arg1, arg2),
+        "rustc" => cc_cmd(legacy_lib_cc::Language::Rust, arg1, arg2),
+        "asm" | "nasm" => cc_cmd(legacy_lib_cc::Language::Asm, arg1, arg2),
         "nic" => nic_cmd(arg1, arg2, tsc_mhz),
         "nvme" => nvme_cmd(arg1, arg2),
         "banner" => {
@@ -415,11 +423,43 @@ fn execute_line(
             crate::kprintln!("up {}s ({}m {}s)", secs, secs / 60, secs % 60);
         }
         "date" => {
+            if arg1 == Some("sync") {
+                if !require_root(session, "sync system CMOS RTC via SNTP") {
+                    return;
+                }
+                let res = crate::net::sntp_sync_utc("pool.ntp.org", tsc_mhz)
+                    .or_else(|_| crate::net::sntp_sync_utc("time.cloudflare.com", tsc_mhz));
+                match res {
+                    Ok((unix, srv_ip)) => {
+                        let utc = crate::acpi::unix_secs_to_rtc(unix);
+                        match crate::acpi::write_cmos_rtc(utc) {
+                            Ok(()) => crate::kprintln!(
+                                "[date] Synced via SNTP ({}) -> {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                                crate::net::format_ipv4(srv_ip),
+                                utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second
+                            ),
+                            Err(e) => crate::kprintln!("[date] RTC write error: {}", e),
+                        }
+                    }
+                    Err(e) => crate::kprintln!("[date] SNTP sync failed: {}", e),
+                }
+                return;
+            }
             let dt = read_cmos_rtc();
-            crate::kprintln!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC (CMOS RTC)",
-                dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-            );
+            let (tz_off, tz_name) = crate::installer::active_tz_hours();
+            if arg1 == Some("utc") || tz_off == 0 {
+                crate::kprintln!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC (CMOS RTC)",
+                    dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+                );
+            } else {
+                let loc = crate::acpi::apply_tz_offset(dt, tz_off);
+                crate::kprintln!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {} (UTC{:+}) | UTC {:02}:{:02}:{:02}",
+                    loc.year, loc.month, loc.day, loc.hour, loc.minute, loc.second,
+                    tz_name, tz_off, dt.hour, dt.minute, dt.second
+                );
+            }
         }
         "sysctl" => sysctl_cmd(arg1, rsdp_addr, tsc_mhz, hw_profile),
         "vmstat" => vmstat_cmd(),
@@ -483,6 +523,7 @@ fn execute_line(
                 .unwrap_or(cmd.len());
             let body = cmd[text_start.min(cmd.len())..].trim();
             VFS.lock().write(path, body.as_bytes().to_vec());
+            let _ = crate::persist::sync_vfs();
             crate::kprintln!("[OK] Wrote {} bytes to {}", body.len(), path);
         }
         "touch" => {
@@ -493,10 +534,13 @@ fn execute_line(
             if is_protected_path(path) && !require_root(session, "create system files") {
                 return;
             }
-            let mut vfs = VFS.lock();
-            if !vfs.exists(path) {
-                vfs.write(path, Vec::new());
+            {
+                let mut vfs = VFS.lock();
+                if !vfs.exists(path) {
+                    vfs.write(path, Vec::new());
+                }
             }
+            let _ = crate::persist::sync_vfs();
             crate::kprintln!("[OK] Touched {}", path);
         }
         "cp" => {
@@ -507,10 +551,18 @@ fn execute_line(
             if is_protected_path(dst) && !require_root(session, "copy into system path") {
                 return;
             }
-            let mut vfs = VFS.lock();
-            if let Some(bytes) = vfs.read(src) {
-                let len = bytes.len();
-                vfs.write(dst, bytes);
+            let copied_len = {
+                let mut vfs = VFS.lock();
+                if let Some(bytes) = vfs.read(src) {
+                    let len = bytes.len();
+                    vfs.write(dst, bytes);
+                    Some(len)
+                } else {
+                    None
+                }
+            };
+            if let Some(len) = copied_len {
+                let _ = crate::persist::sync_vfs();
                 crate::kprintln!("[OK] Copied {} -> {} ({} B)", src, dst, len);
             } else {
                 crate::kprintln!("cp: {}: not found", src);
@@ -524,6 +576,7 @@ fn execute_line(
                         return;
                     }
                     VFS.lock().mkdir(dir);
+                    let _ = crate::persist::sync_vfs();
                     crate::kprintln!("[OK] mkdir {}", dir);
                 }
                 None => crate::kprintln!("Usage: mkdir [-p] <dir>"),
@@ -540,6 +593,7 @@ fn execute_line(
                 return;
             }
             if VFS.lock().rename(src, dst) {
+                let _ = crate::persist::sync_vfs();
                 crate::kprintln!("[OK] Moved {} -> {}", src, dst);
             } else {
                 crate::kprintln!("mv: {}: not found", src);
@@ -587,9 +641,15 @@ fn execute_line(
         }
         "mouse" => {
             let (x, y, btns, pkts) = mouse_snapshot();
+            let (id, plen) = mouse_wheel_info();
+            let proto = match id {
+                4 => "Explorer (5-btn + wheel)",
+                3 => "IntelliMouse (wheel)",
+                _ => "Standard PS/2 (3-byte)",
+            };
             crate::kprintln!(
-                "[PS2-MOUSE] X={} Y={} | L={} R={} M={} | packets={}",
-                x, y, (btns & 1) != 0, (btns & 2) != 0, (btns & 4) != 0, pkts
+                "[PS2-MOUSE] X={} Y={} | L={} R={} M={} | packets={} | proto={} ({}B frames)",
+                x, y, (btns & 1) != 0, (btns & 2) != 0, (btns & 4) != 0, pkts, proto, plen
             );
         }
         "mem" => {
@@ -655,11 +715,12 @@ fn execute_line(
             }
         }
         "smbus" => probe_smbus_cmd(),
-        "e1000" | "ifconfig" => probe_e1000_cmd(false),
+        "e1000" => probe_e1000_cmd(false),
+        "ifconfig" => ifconfig_cmd(&tokens[1..], tsc_mhz),
+        "dhclient" => ifconfig_cmd(&[String::from("dhcp")], tsc_mhz),
         "net-tx" => probe_e1000_cmd(true),
         "ahci" => probe_ahci_cmd(arg1 == Some("identify")),
         "disk" | "lsblk" => probe_disk_cmd(),
-        "nvme" => probe_nvme_cmd(),
         "hda" => probe_hda_cmd(),
         "hdmi" => probe_hdmi_cmd(),
         "usb" | "lsusb" => probe_usb_all_cmd(),
@@ -724,9 +785,20 @@ fn execute_line(
                 return;
             }
             if VFS.lock().remove(path) {
+                let _ = crate::persist::sync_vfs();
                 crate::kprintln!("[OK] Removed {}", path);
             } else {
                 crate::kprintln!("rm: {}: not found", path);
+            }
+        }
+        "sync" => {
+            match crate::persist::sync_vfs() {
+                Ok(n) => crate::kprintln!(
+                    "[sync] Flushed {} file(s) to {}",
+                    n,
+                    crate::persist::mounted_root_device()
+                ),
+                Err(e) => crate::kprintln!("[sync] {}", e),
             }
         }
         "legacy-update" => bsd_cmds::legacy_update_cmd(&tokens[1..]),
@@ -811,11 +883,13 @@ fn execute_line(
         }
         "reboot" => {
             if require_root(session, "reboot system") {
+                let _ = crate::persist::sync_vfs();
                 reboot_8042();
             }
         }
         "poweroff" => {
             if require_root(session, "power off system") {
+                let _ = crate::persist::sync_vfs();
                 system_poweroff();
             }
         }
@@ -892,8 +966,9 @@ fn create_cmd(args: &[String], session: &SessionContext) {
 
     vfs.write("/etc/passwd", new_passwd.into_bytes());
     vfs.write("/etc/shadow", new_shadow.into_bytes());
-    let profile_txt = format!("# LegacyOS User Profile\nUSER={}\nHOME={}\n", username, home);
-    vfs.write(&format!("{}/.profile", home), profile_txt.into_bytes());
+    vfs.ensure_user_home_dirs_locked(&username);
+    drop(vfs);
+    let _ = crate::persist::sync_vfs();
 
     crate::kprintln!(
         "[OK] Created {} '{}' (Name='{}', uid={}, home={})",
@@ -1020,6 +1095,8 @@ fn passwd_cmd(session: &SessionContext) {
     let salt = unsafe { core::arch::x86_64::_rdtsc() } ^ 0xA5A5_5A5A;
     let updated = upsert_shadow_entry(&shadow_txt, &session.username, salt, &new_pw);
     vfs.write("/etc/shadow", updated.into_bytes());
+    drop(vfs);
+    let _ = crate::persist::sync_vfs();
     crate::kprintln!("[OK] Password updated for '{}'.", session.username);
 }
 
@@ -1055,11 +1132,27 @@ fn hwprofile_cmd(hw_profile: HardwareProfile) {
     let cpu = detect_cpu();
     let pci = unsafe { scan_pci() };
     let report = detect_hardware_profile(&cpu, &pci);
+    let detail = crate::hal::detect_detailed_components(&cpu, &pci);
     crate::kprintln!("=== LegacyOS Hardware Auto-Detection & Driver Selection ===");
-    crate::kprintln!("  Active Profile: {} ({:?})", report.profile_name, hw_profile);
+    crate::kprintln!("  Environment:    {} ({:?})", detail.environment, hw_profile);
+    crate::kprintln!("  Active Profile: {}", report.profile_name);
+    crate::kprintln!("  Chipset/Board:  {}", detail.board_chipset);
+    crate::kprintln!("  CPU:            {} ({} cores @ ~{} MHz)", cpu.brand, cpu.logical_cores, cpu.tsc_mhz);
     crate::kprintln!("  Hypervisor Sig: {}", report.hypervisor_sig);
-    crate::kprintln!("  GPU Stack:      {}", report.gpu_driver);
+    crate::kprintln!("  GPU Hardware:   {} -> {}", detail.gpu_name, report.gpu_driver);
     crate::kprintln!("  Network Stack:  {}", report.net_driver);
+    if !detail.nic_names.is_empty() {
+        crate::kprintln!("  Detected NICs:  {}", detail.nic_names.join(", "));
+    }
+    if !detail.storage_names.is_empty() {
+        crate::kprintln!("  Storage Ctrls:  {}", detail.storage_names.join(", "));
+    }
+    if !detail.audio_names.is_empty() {
+        crate::kprintln!("  Audio Ctrls:    {}", detail.audio_names.join(", "));
+    }
+    if !detail.usb_names.is_empty() {
+        crate::kprintln!("  USB Ctrls:      {}", detail.usb_names.join(", "));
+    }
     crate::kprintln!("  Storage Stack:  {}", report.storage_driver);
     crate::kprintln!("  USB 1-3.1:      {}", report.usb_driver);
 }
@@ -1098,13 +1191,16 @@ fn theme_cmd(arg: Option<&str>) {
         Some(name) => match theme_by_name(name) {
             Some(t) => {
                 fb_console::apply_theme(t);
-                let mut vfs = VFS.lock();
-                let rc = vfs
-                    .read("/etc/rc.conf")
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_default();
-                let updated = set_kv_value(&rc, "console_theme", t.name, true);
-                vfs.write("/etc/rc.conf", updated.into_bytes());
+                {
+                    let mut vfs = VFS.lock();
+                    let rc = vfs
+                        .read("/etc/rc.conf")
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_default();
+                    let updated = set_kv_value(&rc, "console_theme", t.name, true);
+                    vfs.write("/etc/rc.conf", updated.into_bytes());
+                }
+                let _ = crate::persist::sync_vfs();
                 crate::kprintln!("[OK] Applied theme '{}' & updated /etc/rc.conf", t.name);
             }
             None => crate::kprintln!("Unknown theme '{}'. Type 'theme list'.", name),
@@ -1117,13 +1213,16 @@ fn hostname_cmd(arg: Option<&str>) {
         None => crate::kprintln!("{}", current_hostname()),
         Some(new_host) => {
             fb_console::set_hostname(new_host);
-            let mut vfs = VFS.lock();
-            let rc = vfs
-                .read("/etc/rc.conf")
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default();
-            let updated = set_kv_value(&rc, "hostname", new_host, true);
-            vfs.write("/etc/rc.conf", updated.into_bytes());
+            {
+                let mut vfs = VFS.lock();
+                let rc = vfs
+                    .read("/etc/rc.conf")
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default();
+                let updated = set_kv_value(&rc, "hostname", new_host, true);
+                vfs.write("/etc/rc.conf", updated.into_bytes());
+            }
+            let _ = crate::persist::sync_vfs();
             crate::kprintln!("[OK] Hostname set to '{}' (/etc/rc.conf updated)", new_host);
         }
     }
@@ -1161,13 +1260,16 @@ fn repo_cmd(sub: Option<&str>, rest: &str) {
                 return;
             };
             let ext = it.next().unwrap_or(if url.ends_with(".kl") { ".kl" } else { ".rpkg" });
-            let mut vfs = VFS.lock();
-            let current = vfs
-                .read("/etc/download-repo.xml")
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_else(|| String::from("<legacyos-repo version=\"1\">\n  <packages>\n  </packages>\n</legacyos-repo>\n"));
-            let updated = append_repo_item_xml(&current, name, ext, url, "custom");
-            vfs.write("/etc/download-repo.xml", updated.into_bytes());
+            {
+                let mut vfs = VFS.lock();
+                let current = vfs
+                    .read("/etc/download-repo.xml")
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_else(|| String::from("<legacyos-repo version=\"1\">\n  <packages>\n  </packages>\n</legacyos-repo>\n"));
+                let updated = append_repo_item_xml(&current, name, ext, url, "custom");
+                vfs.write("/etc/download-repo.xml", updated.into_bytes());
+            }
+            let _ = crate::persist::sync_vfs();
             crate::kprintln!("[OK] Added {} ({}) -> {} to /etc/download-repo.xml", name, ext, url);
         }
         "set" => {
@@ -1176,17 +1278,23 @@ fn repo_cmd(sub: Option<&str>, rest: &str) {
                 crate::kprintln!("Usage: repo set <repo_id> <new_url>");
                 return;
             };
-            let mut vfs = VFS.lock();
-            let Some(xml) = vfs
-                .read("/etc/download-repo.xml")
-                .and_then(|b| String::from_utf8(b).ok())
-            else {
-                crate::kprintln!("/etc/download-repo.xml not found");
-                return;
+            let changed = {
+                let mut vfs = VFS.lock();
+                let Some(xml) = vfs
+                    .read("/etc/download-repo.xml")
+                    .and_then(|b| String::from_utf8(b).ok())
+                else {
+                    crate::kprintln!("/etc/download-repo.xml not found");
+                    return;
+                };
+                let (updated, changed) = update_repo_url_xml(&xml, repo_id, new_url);
+                if changed {
+                    vfs.write("/etc/download-repo.xml", updated.into_bytes());
+                }
+                changed
             };
-            let (updated, changed) = update_repo_url_xml(&xml, repo_id, new_url);
             if changed {
-                vfs.write("/etc/download-repo.xml", updated.into_bytes());
+                let _ = crate::persist::sync_vfs();
                 crate::kprintln!("[OK] Updated repo '{}' URL -> {}", repo_id, new_url);
             } else {
                 crate::kprintln!("[ERR] Repo id '{}' not found in /etc/download-repo.xml", repo_id);
@@ -1441,7 +1549,11 @@ fn devinfo_cmd(hw_profile: HardwareProfile) {
 fn probe_smbus_cmd() {
     let devs = unsafe { scan_pci() };
     let mut found = 0usize;
+    let mut is_amd_fch = false;
     for d in devs {
+        if d.vendor_id == crate::hal::VENDOR_AMD_HOST {
+            is_amd_fch = true;
+        }
         if legacy_drv_acpi_ec::drv_smbus_match(d.vendor_id, d.device_id) {
             crate::kprintln!(
                 "[smbus] {:02x}:{:02x}.{} {:04x}:{:04x} IRQ={} ({})",
@@ -1452,6 +1564,22 @@ fn probe_smbus_cmd() {
     }
     if found == 0 {
         crate::kprintln!("[smbus] No PIIX4/AMD FCH SMBus controller detected.");
+    }
+    if is_amd_fch {
+        let (lo, hi) = unsafe {
+            let mut idx = Port::<u8>::new(legacy_drv_amd_chipset::FCH_PMIO_INDEX);
+            let mut dat = Port::<u8>::new(legacy_drv_amd_chipset::FCH_PMIO_DATA);
+            idx.write(legacy_drv_amd_chipset::FCH_PMIO_SMBUS_ADDR_LO);
+            let lo = dat.read();
+            idx.write(legacy_drv_amd_chipset::FCH_PMIO_SMBUS_ADDR_HI);
+            let hi = dat.read();
+            (lo, hi)
+        };
+        if let Some(base) = legacy_drv_amd_chipset::decode_fch_smbus_base(lo, hi) {
+            crate::kprintln!("[amd-fch] PMIO 0xCD6/0xCD7 -> SMBus I/O base={:#06x}", base);
+        } else {
+            crate::kprintln!("[amd-fch] PMIO 0xCD6/0xCD7 SMBus decode={:#04x}:{:#04x} (inactive/disabled)", hi, lo);
+        }
     }
     let raw_ec = unsafe { Port::<u8>::new(legacy_drv_acpi_ec::EC_PORT_CMD_STS).read() };
     let ec = legacy_drv_acpi_ec::decode_ec_status(raw_ec);
@@ -1620,13 +1748,15 @@ fn gfx_bench_cmd(tsc_mhz: u32) {
 
 fn probe_e1000_cmd(send_arp: bool) {
     let devs = unsafe { scan_pci() };
-    for d in devs {
+    let mut found = false;
+    for d in &devs {
         if legacy_drv_e1000::drv_e1000_match(d.vendor_id, d.device_id) && d.bar0_phys != 0 {
             unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
             if let Some(mmio) = unsafe { map_mmio_pages(d.bar0_phys, 24) } {
+                found = true;
                 let info_before = unsafe { legacy_drv_e1000::probe_e1000_mmio(mmio) };
                 crate::kprintln!(
-                    "[e1000] IRQ={} BAR0={:#x} | MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | Link={} | Duplex={} | {} Mbps",
+                    "em0 [e1000] IRQ={} BAR0={:#x} | MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | Link={} | Duplex={} | {} Mbps",
                     d.irq_line, d.bar0_phys,
                     info_before.mac[0], info_before.mac[1], info_before.mac[2],
                     info_before.mac[3], info_before.mac[4], info_before.mac[5],
@@ -1665,11 +1795,168 @@ fn probe_e1000_cmd(send_arp: bool) {
                         info_before.good_tx_packets, info_before.total_tx_packets
                     );
                 }
-                return;
+            }
+        } else if legacy_drv_e1000e::drv_e1000e_match(d.vendor_id, d.device_id) {
+            let bar = if d.bar0_phys != 0 {
+                d.bar0_phys
+            } else {
+                unsafe { pci_find_mmio_bar(d.bus, d.dev, d.func) }
+            };
+            if bar != 0 {
+                unsafe {
+                    pci_ensure_d0(d.bus, d.dev, d.func);
+                    pci_enable_mmio_busmaster(d.bus, d.dev, d.func);
+                }
+                if let Some(mmio) = unsafe { map_mmio_pages(bar, 32) } {
+                    found = true;
+                    unsafe {
+                        legacy_drv_e1000e::set_link_up(mmio);
+                        let _ = legacy_drv_e1000e::ensure_phy_link(mmio);
+                    }
+                    let mut info = unsafe { legacy_drv_e1000e::probe_e1000e_mmio(mmio) };
+                    if !info.link_up && unsafe { legacy_drv_e1000e::mdic_phy_link_up(mmio) } {
+                        info.link_up = true;
+                        if info.speed_mbps == 0 {
+                            info.speed_mbps = 1000;
+                        }
+                    }
+                    crate::kprintln!(
+                        "em0 [e1000e] {} IRQ={} BAR={:#x} | MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | Link={} | {} Mbps | GPRC={} GPTC={}",
+                        legacy_drv_e1000e::device_name(d.device_id).unwrap_or("Intel GbE"),
+                        d.irq_line, bar,
+                        info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5],
+                        info.link_up, info.speed_mbps, info.good_rx_packets, info.good_tx_packets
+                    );
+                }
+            }
+        } else if legacy_drv_rtl8169::drv_rtl8169_match(d.vendor_id, d.device_id) {
+            let bar = unsafe { crate::rtlnic::resolve_rtl_mmio_bar(d) };
+            if bar != 0 {
+                found = true;
+                if legacy_drv_rtl8169::packet_engine_supports_extended(d.vendor_id, d.device_id) && !crate::rtlnic::is_active() {
+                    let _ = crate::rtlnic::init();
+                }
+                if let Some((info, phy)) = crate::rtlnic::device_info() {
+                    let (txf, rxf, rxerr) = crate::rtlnic::stats().unwrap_or((0, 0, 0));
+                    crate::kprintln!(
+                        "re0 [rtl8169] {} IRQ={} BAR={:#x} | MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | Link={} | Duplex={} | {} Mbps",
+                        info.family, d.irq_line, bar,
+                        info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5],
+                        info.link_up, info.full_duplex, info.speed_mbps
+                    );
+                    crate::kprintln!(
+                        "        PHY ID={:#010x} BMCR={:#06x} BMSR={:#06x} | TX={} RX={} Err={}",
+                        phy.phy_id, phy.bmcr, phy.bmsr, txf, rxf, rxerr
+                    );
+                    if send_arp {
+                        let mut frame = [0u8; 64];
+                        let flen = build_arp_request(&mut frame, info.mac, [10, 0, 2, 15], [10, 0, 2, 2]).unwrap_or(42);
+                        let res = crate::rtlnic::send(&frame[..flen.max(60)]);
+                        crate::kprintln!("[re0-tx] ARP {}B tx={:?}", flen.max(60), res);
+                    }
+                } else {
+                    unsafe {
+                        pci_ensure_d0(d.bus, d.dev, d.func);
+                        pci_enable_mmio_busmaster(d.bus, d.dev, d.func);
+                    }
+                    if let Some(mmio) = unsafe { map_mmio_pages(bar, 2) } {
+                        let info = unsafe { legacy_drv_rtl8169::probe_rtl8169_mmio(mmio, d.device_id) };
+                        let phy = unsafe { legacy_drv_rtl8169::probe_rtl8169_phy_for_device(mmio, d.device_id) };
+                        crate::kprintln!(
+                            "re0 [rtl8169] {} IRQ={} BAR={:#x} | MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | Link={} | {} Mbps | PHY={:#010x}",
+                            info.family, d.irq_line, bar,
+                            info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5],
+                            info.link_up, info.speed_mbps, phy.phy_id
+                        );
+                    }
+                }
             }
         }
     }
-    crate::kprintln!("[e1000] No Intel 82540EM/82545EM controller detected.");
+    if !found {
+        crate::kprintln!("[e1000] No Intel e1000/e1000e or Realtek RTL8111/8168 NIC detected.");
+    }
+}
+
+fn ifconfig_cmd(args: &[String], tsc_mhz: u32) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    if sub == "dhcp" {
+        match crate::net::run_dhcp(tsc_mhz) {
+            Ok(s) => print_ifconfig_snapshot(&s),
+            Err(e) => crate::kprintln!("[dhclient] {}", e),
+        }
+        return;
+    }
+    if let Some(ip) = crate::net::parse_ipv4_str(sub) {
+        let mut mask = [255, 255, 255, 0];
+        let mut gw = [ip[0], ip[1], ip[2], 1];
+        let mut dns = gw;
+        let mut i = 1usize;
+        while i + 1 < args.len() {
+            match args[i].as_str() {
+                "netmask" => {
+                    if let Some(m) = crate::net::parse_ipv4_str(&args[i + 1]) {
+                        mask = m;
+                    }
+                    i += 2;
+                }
+                "gw" | "gateway" => {
+                    if let Some(g) = crate::net::parse_ipv4_str(&args[i + 1]) {
+                        gw = g;
+                    }
+                    i += 2;
+                }
+                "dns" => {
+                    if let Some(d) = crate::net::parse_ipv4_str(&args[i + 1]) {
+                        dns = d;
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        match crate::net::set_static(ip, mask, gw, dns) {
+            Ok(s) => print_ifconfig_snapshot(&s),
+            Err(e) => crate::kprintln!("[ifconfig] {}", e),
+        }
+        return;
+    }
+
+    match crate::net::ensure_online(tsc_mhz) {
+        Ok(s) => print_ifconfig_snapshot(&s),
+        Err(e) => {
+            crate::kprintln!("[ifconfig] {}", e);
+            probe_e1000_cmd(false);
+        }
+    }
+}
+
+fn print_ifconfig_snapshot(s: &crate::net::NetStatusSnapshot) {
+    crate::kprintln!(
+        "{}: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX> mtu 1500 ({})",
+        s.ifname, s.driver_name
+    );
+    crate::kprintln!("        ether {}", crate::net::format_mac(s.mac));
+    crate::kprintln!(
+        "        media: Ethernet {} ({} Mbps, {})",
+        if s.link_up { "active" } else { "no carrier" },
+        s.speed_mbps,
+        if s.full_duplex { "full-duplex" } else { "half-duplex" }
+    );
+    if s.ip != [0; 4] {
+        crate::kprintln!(
+            "        inet {} netmask {} gateway {} dns {} ({})",
+            crate::net::format_ipv4(s.ip),
+            crate::net::format_ipv4(s.mask),
+            crate::net::format_ipv4(s.gateway),
+            crate::net::format_ipv4(s.dns),
+            if s.dhcp_leased { "dhcp" } else { "static" }
+        );
+    } else {
+        crate::kprintln!("        inet 0.0.0.0 (no lease yet — run 'ifconfig dhcp' or 'ifconfig <ip> gw <gw>')");
+    }
+    crate::kprintln!("        stats: tx_frames={} rx_frames={}", s.tx_frames, s.rx_frames);
+    crate::kprintln!("lo0: inet 127.0.0.1 netmask 255.0.0.0 (loopback)");
 }
 
 fn probe_ahci_cmd(run_identify: bool) {
@@ -1731,7 +2018,7 @@ fn probe_ahci_cmd(run_identify: bool) {
 }
 
 fn probe_disk_cmd() {
-    crate::kprintln!("=== LegacyOS Storage & Block Probe (drv_ahci.kl + drv_ata.kl) ===");
+    crate::kprintln!("=== LegacyOS Storage & Block Probe (drv_ahci.kl + drv_ata.kl + drv_nvme.kl) ===");
     probe_ahci_cmd(true);
     let pri_sts = unsafe { Port::<u8>::new(ATA_PRIMARY_IO + 7).read() };
     let sec_sts = unsafe { Port::<u8>::new(ATA_SECONDARY_IO + 7).read() };
@@ -1739,6 +2026,26 @@ fn probe_disk_cmd() {
         "[ata-pio] Primary 0x1F7={:#04x} | Secondary 0x177={:#04x}",
         pri_sts, sec_sts
     );
+    for d in unsafe { legacy_drv_ata::probe_ata_disks() } {
+        crate::kprintln!(
+            "  ada_ide{} ({:#x}/{}): {} | {} MiB | LBA48={}",
+            d.channel_idx,
+            d.io_base,
+            if d.slave { "slave" } else { "master" },
+            d.info.model,
+            d.info.size_mib,
+            d.info.lba48_supported
+        );
+    }
+    crate::nvme::init();
+    if let Some(ni) = crate::nvme::info() {
+        crate::kprintln!(
+            "  nvme0n1: {} | {} MiB | block={}B",
+            ni.model,
+            ni.bytes >> 20,
+            ni.block_size
+        );
+    }
 }
 
 fn probe_nvme_cmd() {
@@ -1904,7 +2211,7 @@ fn probe_vbox_cmd() {
     for d in devs {
         if legacy_drv_vbox::drv_vbox_match(d.vendor_id, d.device_id) {
             crate::kprintln!(
-                "[vbox] {:02x}:{:02x}.{} {:04x}:{:04x} IRQ={} BAR0={:#x} ({})",
+                "[vbox-pci] {:02x}:{:02x}.{} {:04x}:{:04x} IRQ={} BAR0={:#x} ({})",
                 d.bus, d.dev, d.func, d.vendor_id, d.device_id, d.irq_line, d.bar0_phys, d.description
             );
             found += 1;
@@ -1912,6 +2219,46 @@ fn probe_vbox_cmd() {
     }
     if found == 0 {
         crate::kprintln!("[vbox] Not running on Oracle VirtualBox PCI devices.");
+        return;
+    }
+    if let Some(v) = crate::hal::probe_vbox_guest() {
+        if v.has_vmmdev {
+            crate::kprintln!(
+                "  VMMDev:  I/O={:#06x} | guest_info_rc={:?} | info2_rc={:?}",
+                v.vmmdev_io_port, v.guest_info_rc, v.guest_info2_rc
+            );
+            if let Some(m) = v.vmmdev_mmio {
+                crate::kprintln!(
+                    "  MMIO:    valid={} ver={:#010x} size={}B host_events={:#010x}",
+                    m.valid, m.version, m.size, m.host_events
+                );
+            }
+            if let Some(ms) = v.host_time_ms {
+                crate::kprintln!("  HostUTC: {} ms since Unix epoch", ms);
+            }
+            if let Some(mf) = v.mouse_features {
+                crate::kprintln!("  Mouse:   VMMDev mouse_features={:#010x}", mf);
+            }
+            if let Some((w, h, bpp)) = v.display_req {
+                crate::kprintln!("  Display: Host requested mode {}x{}x{}bpp", w, h, bpp);
+            }
+        }
+        if v.has_vmsvga {
+            crate::kprintln!(
+                "  VMSVGA:  I/O={:#06x} id={:#x?} vram={} MiB max_res={:?}",
+                v.vmsvga_io_base,
+                v.vmsvga_id,
+                v.vmsvga_vram_mib.unwrap_or(0),
+                v.vmsvga_max_res
+            );
+        }
+        if v.has_vbe {
+            crate::kprintln!(
+                "  VBoxVBE: id={:#x?} vram={} MiB",
+                v.vbe_id,
+                v.vbe_vram_mib.unwrap_or(0)
+            );
+        }
     }
 }
 
@@ -1983,29 +2330,41 @@ fn probe_gpu_cmd() {
     let devs = unsafe { scan_pci() };
     for d in devs {
         if d.class_code == 0x03 || legacy_drv_amdgpu::drv_amdgpu_match(d.vendor_id, d.device_id) {
+            let pcie_link = unsafe { crate::hal::pci_read_pcie_link(d.bus, d.dev, d.func) };
+            let link_str = match pcie_link {
+                Some((gen, width)) => format!("PCIe Gen{} x{}", gen, width),
+                None => String::from("Legacy/Internal"),
+            };
             if legacy_drv_amdgpu::drv_amdgpu_match(d.vendor_id, d.device_id) {
-                // Map the register BAR (BAR5) so the memory size is read from the hardware, not assumed.
+                // Map the register BAR (BAR5) so CONFIG_MEMSIZE and GRBM_STATUS are read from hardware.
+                if d.bar5_phys != 0 {
+                    unsafe { pci_enable_mmio_busmaster(d.bus, d.dev, d.func) };
+                }
                 let mmio = if d.bar5_phys != 0 { unsafe { crate::mem::map_mmio_pages(d.bar5_phys, 64) } } else { None };
                 let info = unsafe { legacy_drv_amdgpu::probe_amdgpu_info(d.device_id, d.revision, mmio.map_or(core::ptr::null(), |p| p as *const u8)) };
                 let cus = info.compute_units.map_or(alloc::string::String::from("unknown"), |c| alloc::format!("{}", c));
                 let mem = match (info.vram_mib, info.integrated) {
-                    (Some(m), _) => alloc::format!("{} MiB (read from CONFIG_MEMSIZE)", m),
-                    (None, true) => alloc::string::String::from("shared system memory (size set in firmware setup)"),
+                    (Some(m), _) => alloc::format!("{} MiB (CONFIG_MEMSIZE)", m),
+                    (None, true) => alloc::string::String::from("shared system memory"),
                     (None, false) => alloc::string::String::from("not readable"),
                 };
-                crate::kprintln!("[amdgpu] {:02x}:{:02x}.{} {:04x}:{:04x} rev {:02x}: {}", d.bus, d.dev, d.func, d.vendor_id, d.device_id, d.revision, info.name);
-                crate::kprintln!("         compute units: {}   memory: {}", cus, mem);
+                let grbm = match info.grbm_status {
+                    Some(v) => format!("{:#010x} (GUI_ACTIVE={})", v, info.gui_active),
+                    None => String::from("unavailable"),
+                };
+                crate::kprintln!("[amdgpu] {:02x}:{:02x}.{} {:04x}:{:04x} rev {:02x}: {} [{}]", d.bus, d.dev, d.func, d.vendor_id, d.device_id, d.revision, info.name, link_str);
+                crate::kprintln!("         gen={:?}   CUs={}   memory={}   GRBM_STATUS={}", info.generation, cus, mem, grbm);
                 crate::kprintln!("         {}", legacy_drv_amdgpu::status_text(&info));
             } else if legacy_drv_nvidia::drv_nvidia_match(d.vendor_id, d.class_code) {
                 let info = unsafe { legacy_drv_nvidia::probe_nvidia_mmio(d.device_id, core::ptr::null()) };
                 crate::kprintln!(
-                    "[nvidia] {:02x}:{:02x}.{} {:04x}:{:04x} Arch={:?} (UEFI GOP Fallback)",
-                    d.bus, d.dev, d.func, d.vendor_id, d.device_id, info.arch
+                    "[nvidia] {:02x}:{:02x}.{} {:04x}:{:04x} Arch={:?} [{}] (UEFI GOP Fallback)",
+                    d.bus, d.dev, d.func, d.vendor_id, d.device_id, info.arch, link_str
                 );
             } else {
                 crate::kprintln!(
-                    "[gpu] {:02x}:{:02x}.{} {:04x}:{:04x} IRQ={} BAR0={:#x} {}",
-                    d.bus, d.dev, d.func, d.vendor_id, d.device_id, d.irq_line, d.bar0_phys, d.description
+                    "[gpu] {:02x}:{:02x}.{} {:04x}:{:04x} IRQ={} BAR0={:#x} [{}] {}",
+                    d.bus, d.dev, d.func, d.vendor_id, d.device_id, d.irq_line, d.bar0_phys, link_str, d.description
                 );
             }
         }
@@ -2015,6 +2374,10 @@ fn probe_gpu_cmd() {
 /// `nvme` shows the drive; `nvme read <lba>` hex-dumps a sector; `nvme test <lba>` writes a pattern to
 /// a sector, reads it back and restores the original contents.
 fn nvme_cmd(arg1: Option<&str>, arg2: Option<&str>) {
+    if arg1 == Some("probe") {
+        probe_nvme_cmd();
+        return;
+    }
     crate::nvme::init();
     let Some(i) = crate::nvme::info() else {
         match crate::nvme::last_error() {
@@ -2089,7 +2452,13 @@ fn nic_cmd(sub: Option<&str>, target: Option<&str>, tsc_mhz: u32) {
             return;
         }
     }
-    crate::kprintln!("[nic] note: {}", legacy_drv_rtl8169::ring::HW_INIT_NOTE);
+    crate::kprintln!("[nic] {}", legacy_drv_rtl8169::ring::HW_INIT_NOTE);
+    if let Some((info, phy)) = crate::rtlnic::device_info() {
+        crate::kprintln!(
+            "[nic] hw_ver={:#010x} duplex={} mdio_ok={} phy_id={:#010x} bmcr={:#06x} bmsr={:#06x}",
+            info.hw_version, info.full_duplex, phy.mdio_ok, phy.phy_id, phy.bmcr, phy.bmsr
+        );
+    }
     if sub != Some("arp") {
         if let Some((t, r, e)) = crate::rtlnic::stats() {
             crate::kprintln!("[nic] frames sent {}, received {}, receive errors {}", t, r, e);
@@ -2163,7 +2532,100 @@ fn lc_cmd(src_path: Option<&str>, out_path: Option<&str>) {
     );
     let size = image.len();
     VFS.lock().write(&out, image);
+    let _ = crate::persist::sync_vfs();
     crate::kprintln!("[lc] {} -> {} ({} bytes of machine code, {} bytes on disk). Run it with: run {}", src_path, out, payload.len(), size, out);
+}
+
+/// `py <prog.py>` executes a Python 3 script inside the kernel `legacy-lib-py` interpreter.
+fn py_cmd(src_path: Option<&str>) {
+    let Some(src_path) = src_path else {
+        crate::kprintln!("usage: py <script.py>");
+        return;
+    };
+    let Some(bytes) = VFS.lock().read(src_path) else {
+        crate::kprintln!("[py] cannot read {}", src_path);
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        crate::kprintln!("[py] {} is not valid UTF-8 text", src_path);
+        return;
+    };
+    match legacy_lib_py::run_python(text) {
+        Ok(out) => {
+            if !out.is_empty() {
+                crate::kprint!("{}", out);
+                if !out.ends_with('\n') {
+                    crate::kprintln!("");
+                }
+            }
+        }
+        Err(err) => {
+            crate::kprintln!("[py] {}: {}", src_path, err.render());
+        }
+    }
+}
+
+/// `cc`/`cppc`/`rustc`/`asm` compiles source to a native x86_64 `.ex` LXEX binary via `legacy-lib-cc`.
+fn cc_cmd(lang: legacy_lib_cc::Language, src_path: Option<&str>, out_path: Option<&str>) {
+    let tool = match lang {
+        legacy_lib_cc::Language::C => "cc",
+        legacy_lib_cc::Language::Cpp => "cppc",
+        legacy_lib_cc::Language::Rust => "rustc",
+        legacy_lib_cc::Language::Asm => "asm",
+        legacy_lib_cc::Language::Leg | legacy_lib_cc::Language::Python => "cc",
+    };
+    let Some(src_path) = src_path else {
+        crate::kprintln!("usage: {} <source{}> [output.ex]    (then: run <output.ex>)", tool, lang.ext());
+        return;
+    };
+    let Some(bytes) = VFS.lock().read(src_path) else {
+        crate::kprintln!("[{}] cannot read {}", tool, src_path);
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        crate::kprintln!("[{}] {} is not valid UTF-8 text", tool, src_path);
+        return;
+    };
+    let compiled = match lang {
+        legacy_lib_cc::Language::C => legacy_lib_cc::compile_c_to_payload(text),
+        legacy_lib_cc::Language::Cpp => legacy_lib_cc::compile_cpp_to_payload(text),
+        legacy_lib_cc::Language::Rust => legacy_lib_cc::compile_rust_to_payload(text),
+        legacy_lib_cc::Language::Asm => legacy_lib_cc::compile_asm_to_payload(text),
+        legacy_lib_cc::Language::Leg | legacy_lib_cc::Language::Python => {
+            crate::kprintln!("[{}] unsupported target language; use `lc` or `py`", tool);
+            return;
+        }
+    };
+    let payload = match compiled {
+        Ok(p) => p,
+        Err(d) => {
+            crate::kprintln!("[{}] {}:{}", tool, src_path, d.render());
+            return;
+        }
+    };
+    let default_out = {
+        let stem = src_path.rsplit('/').next().unwrap_or(src_path);
+        let stem = stem.strip_suffix(lang.ext()).unwrap_or(stem);
+        alloc::format!("/tmp/{}.ex", stem)
+    };
+    let out = out_path.map(alloc::string::String::from).unwrap_or(default_out);
+    let image = legacy_abi::build_legacy_image(
+        legacy_abi::BinaryKind::ExecutableEx,
+        0x0042_0000,
+        legacy_abi::BinaryCapabilities::CONSOLE_IO,
+        &["liblegacy_sys.kl", "libcc.kl"],
+        &[],
+        &payload,
+    );
+    let size = image.len();
+    {
+        VFS.lock().write(&out, image);
+    }
+    let _ = crate::persist::sync_vfs();
+    crate::kprintln!(
+        "[{}] {} -> {} ({} bytes x86_64 code, {} bytes on disk). Run with: run {}",
+        tool, src_path, out, payload.len(), size, out
+    );
 }
 
 /// `audioinfo` lists codecs and ports; `audioinfo tone [hz]` plays through the selected output;
@@ -2280,20 +2742,26 @@ fn startde_cmd(
             if !require_root(session, "enable auto-start DE in /etc/rc.conf") {
                 return;
             }
-            let mut vfs = VFS.lock();
-            let rc = vfs.read("/etc/rc.conf").and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-            let updated = set_kv_value(&rc, "auto_start_de", "YES", true);
-            vfs.write("/etc/rc.conf", updated.into_bytes());
+            {
+                let mut vfs = VFS.lock();
+                let rc = vfs.read("/etc/rc.conf").and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+                let updated = set_kv_value(&rc, "auto_start_de", "YES", true);
+                vfs.write("/etc/rc.conf", updated.into_bytes());
+            }
+            let _ = crate::persist::sync_vfs();
             crate::kprintln!("[OK] Enabled auto_start_de=\"YES\" in /etc/rc.conf (next boot opens DE automatically).");
         }
         Some("--disable") | Some("disable") | Some("off") => {
             if !require_root(session, "disable auto-start DE in /etc/rc.conf") {
                 return;
             }
-            let mut vfs = VFS.lock();
-            let rc = vfs.read("/etc/rc.conf").and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-            let updated = set_kv_value(&rc, "auto_start_de", "NO", true);
-            vfs.write("/etc/rc.conf", updated.into_bytes());
+            {
+                let mut vfs = VFS.lock();
+                let rc = vfs.read("/etc/rc.conf").and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+                let updated = set_kv_value(&rc, "auto_start_de", "NO", true);
+                vfs.write("/etc/rc.conf", updated.into_bytes());
+            }
+            let _ = crate::persist::sync_vfs();
             crate::kprintln!("[OK] Disabled auto_start_de=\"NO\" in /etc/rc.conf (next boot starts CLI).");
         }
         Some("--status") | Some("status") => {
